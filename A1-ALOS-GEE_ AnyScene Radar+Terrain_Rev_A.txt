@@ -1,0 +1,6204 @@
+/**** ALOS-GEE Any Scene Radar + Terrain Comparison Tool
+ * Rebuild v1 — Part 1: Foundation + UI Architecture
+ *
+ * Purpose:
+ * - Build an ALOS/PALSAR + AW3D30 version using the flexible
+ *   Sentinel Any Scene architecture.
+ *
+ * Core design:
+ * - Draw-your-own AOI
+ * - Independent P1 and P2 product selectors
+ * - Independent P1 and P2 year selectors
+ * - Independent P1 and P2 opacity sliders
+ * - Adjustable terrain thresholds
+ * - Build / Refresh workflow
+ * - Future compare/export/stat modules
+ *
+ * Part 1 includes:
+ * - Drawing tools
+ * - Global settings
+ * - UI option lists
+ * - Product configuration
+ * - Layer placeholders
+ * - Main control panel
+ * - AOI validation
+ ****/
+
+
+// =====================================================
+// PART 1 — FOUNDATION + UI ARCHITECTURE
+// =====================================================
+
+
+// =====================================================
+// MODULE 00 — PROJECT HEADER / GLOBAL SETTINGS
+// Any Scene AOI version
+// =====================================================
+
+var PROJECT_NAME = 'ALOS-GEE Any Scene Radar + Terrain Comparison Tool';
+
+var EXPORT_SCALE = 25;
+
+// No default AOI.
+// User must draw rectangle or polygon before building.
+var DEFAULT_TEST_AOI = null;
+
+var DEFAULT_CENTER = [-98.5795, 39.8283]; // CONUS center
+var DEFAULT_ZOOM = 4;
+
+var activeRoi = null;
+
+var p1Year = '2018';
+var p2Year = '2024';
+
+var p1Product = 'HH Backscatter';
+var p2Product = 'HH Backscatter';
+
+var p1Scene = null;
+var p2Scene = null;
+
+var useSatelliteBasemap = true;
+
+var lowlandThresholdMeters = 1290;
+var shorelineLowerMeters = 1285;
+var shorelineUpperMeters = 1290;
+
+Map.setOptions('SATELLITE');
+Map.setCenter(DEFAULT_CENTER[0], DEFAULT_CENTER[1], DEFAULT_ZOOM);
+
+
+// =====================================================
+// MODULE 01 — DRAWING TOOLS SETUP
+// Any Scene AOI version — maintenance-safe AOI state
+//
+// Purpose:
+// - Keeps one Geometry Imports layer named AOI.
+// - Uses activeRoi as the stored working AOI.
+// - Provides getActiveAoi(), because later modules call that name.
+// - Keeps getDrawnAoi() as a compatibility alias.
+// - Does not move or recenter the map.
+// =====================================================
+
+var drawingTools = Map.drawingTools();
+
+drawingTools.setShown(true);
+drawingTools.setLinked(false);
+drawingTools.setDrawModes(['rectangle', 'polygon']);
+
+var suppressDrawingEvents = false;
+
+function makeAoiGeometryLayer(geometry) {
+  var geometries = [];
+
+  if (geometry) {
+    geometries = [geometry];
+  }
+
+  return ui.Map.GeometryLayer({
+    geometries: geometries,
+    name: 'AOI',
+    color: 'FF0000'
+  });
+}
+
+function clearDrawingLayersSafely() {
+  suppressDrawingEvents = true;
+
+  while (drawingTools.layers().length() > 0) {
+    drawingTools.layers().remove(drawingTools.layers().get(0));
+  }
+
+  suppressDrawingEvents = false;
+}
+
+function resetDrawingLayer() {
+  clearDrawingLayersSafely();
+
+  suppressDrawingEvents = true;
+
+  drawingTools.layers().add(
+    makeAoiGeometryLayer(activeRoi)
+  );
+
+  suppressDrawingEvents = false;
+}
+
+function readGeometryFromLayer(layerIndex) {
+  if (drawingTools.layers().length() <= layerIndex) {
+    return null;
+  }
+
+  var layer = drawingTools.layers().get(layerIndex);
+
+  if (!layer) {
+    return null;
+  }
+
+  var geoms;
+
+  try {
+    geoms = layer.geometries();
+  } catch (err) {
+    print('AOI geometry read failed:', err);
+    return null;
+  }
+
+  if (!geoms || geoms.length() === 0) {
+    return null;
+  }
+
+  var geom = geoms.get(0);
+
+  if (!geom) {
+    return null;
+  }
+
+  return ee.Geometry(geom);
+}
+
+function getActiveAoi() {
+  // First trust the cached working AOI.
+  if (activeRoi) {
+    return activeRoi;
+  }
+
+  // Then try reading the first Geometry Imports layer.
+  var drawn = readGeometryFromLayer(0);
+
+  if (drawn) {
+    activeRoi = drawn;
+    return activeRoi;
+  }
+
+  return null;
+}
+
+// Compatibility alias.
+// Older parts of the script used getDrawnAoi();
+// newer parts use getActiveAoi().
+function getDrawnAoi() {
+  return getActiveAoi();
+}
+
+function captureAoiGeometry(geometry) {
+  if (suppressDrawingEvents) {
+    return;
+  }
+
+  if (!geometry) {
+    return;
+  }
+
+  activeRoi = ee.Geometry(geometry);
+
+  try {
+    if (typeof statusLabel !== 'undefined') {
+      statusLabel.setValue(
+        'AOI captured. Click Exit, then Build / Refresh ALOS Scenes.'
+      );
+    }
+  } catch (err) {
+    print('AOI captured.');
+  }
+}
+
+drawingTools.onDraw(function(geometry) {
+  captureAoiGeometry(geometry);
+});
+
+drawingTools.onEdit(function(geometry) {
+  captureAoiGeometry(geometry);
+});
+
+drawingTools.onErase(function() {
+  if (suppressDrawingEvents) {
+    return;
+  }
+
+  activeRoi = null;
+
+  try {
+    if (typeof statusLabel !== 'undefined') {
+      statusLabel.setValue('AOI erased. Draw a new AOI.');
+    }
+  } catch (err) {
+    print('AOI erased.');
+  }
+});
+
+resetDrawingLayer();
+
+
+// =====================================================
+// MODULE 02 — UI OPTION LISTS
+// =====================================================
+
+var availableYears = ['2007', '2008', '2009', '2010', '2015', '2016',
+  '2017', '2018', '2019', '2020', '2021', '2022', '2023', '2024'];
+
+var PRODUCT_OPTIONS = [
+  'HH Backscatter',
+  'HV Backscatter',
+  'HH/HV Ratio',
+  'Radar RGB Composite',
+  'DSM Elevation',
+  'Slope',
+  'Hillshade',
+  'Elevation Classes',
+  'Lowland Elevation Mask',
+  'Elevation Range Mask'
+];
+
+var RADAR_PRODUCTS = [
+  'HH Backscatter',
+  'HV Backscatter',
+  'HH/HV Ratio',
+  'Radar RGB Composite'
+];
+
+var TERRAIN_PRODUCTS = [
+  'DSM Elevation',
+  'Slope',
+  'Hillshade',
+  'Elevation Classes',
+  'Lowland Elevation Mask',
+  'Elevation Range Mask'
+];
+
+var COMPARABLE_PRODUCTS = [
+  'HH Backscatter',
+  'HV Backscatter',
+  'HH/HV Ratio',
+  'DSM Elevation',
+  'Slope',
+  'Elevation Classes',
+  'Lowland Elevation Mask',
+  'Elevation Range Mask'
+];
+
+function isRadarProduct(productName) {
+  return RADAR_PRODUCTS.indexOf(productName) !== -1;
+}
+
+function isTerrainProduct(productName) {
+  return TERRAIN_PRODUCTS.indexOf(productName) !== -1;
+}
+
+function canCompareProducts() {
+  return p1Product === p2Product &&
+    COMPARABLE_PRODUCTS.indexOf(p1Product) !== -1;
+}
+
+
+// =====================================================
+// MODULE 03 — VISUALIZATION CONFIG PLACEHOLDERS
+// Generic-location contrast version
+// =====================================================
+
+var VIS = {
+  'HH Backscatter': {
+    min: -25,
+    max: 0,
+    palette: ['000000', 'ffffff']
+  },
+
+  'HV Backscatter': {
+    min: -30,
+    max: -5,
+    palette: ['000000', 'ffffff']
+  },
+
+  'HH/HV Ratio': {
+    min: 0,
+    max: 12,
+    palette: ['0000ff', '00ffff', 'ffff00', 'ff0000']
+  },
+
+  'Radar RGB Composite': {
+    bands: ['HH_dB', 'HV_dB', 'HH_minus_HV_dB'],
+    min: [-25, -30, 0],
+    max: [0, -5, 12]
+  },
+
+  'DSM Elevation': {
+    min: 0,
+    max: 3000,
+    palette: [
+      '0000ff', '00ffff', '00ff00',
+      'ffff00', 'ff9900', 'ff0000', 'ffffff'
+    ]
+  },
+
+  'Slope': {
+    min: 0,
+    max: 35,
+    palette: ['ffffff', 'ffff00', 'ff9900', 'ff0000', '800000']
+  },
+
+  'Hillshade': {
+    min: 0,
+    max: 1,
+    palette: ['000000', 'ffffff']
+  },
+
+  'Elevation Classes': {
+    min: 1,
+    max: 10,
+    palette: [
+      '000066', '0033cc', '0066ff', '00cccc', '00ff66',
+      'ffff00', 'ff9900', 'ff3300', 'cc0000', 'ffffff'
+    ]
+  },
+
+  'Lowland Elevation Mask': {
+    min: 0,
+    max: 1,
+    palette: ['00ffff']
+  },
+
+  'Elevation Range Mask': {
+    min: 0,
+    max: 1,
+    palette: ['ff00ff']
+  }
+};
+
+
+// =====================================================
+// MODULE 04 — MAP LAYER PLACEHOLDERS
+// Any Scene AOI version
+// =====================================================
+
+var emptyImage = ee.Image.constant(0).updateMask(ee.Image.constant(0));
+
+var layerP1Main = ui.Map.Layer(
+  emptyImage,
+  {},
+  'P1 Layer not built',
+  false
+);
+
+var layerP2Main = ui.Map.Layer(
+  emptyImage,
+  {},
+  'P2 Layer not built',
+  true
+);
+
+var layerDelta = ui.Map.Layer(
+  emptyImage,
+  {min: -5, max: 5, palette: ['ff00ff', '000000', '00ffff']},
+  'Delta P2 - P1',
+  false
+);
+
+var layerGain = ui.Map.Layer(
+  emptyImage,
+  {palette: ['00ffff']},
+  'Gain',
+  false
+);
+
+var layerLoss = ui.Map.Layer(
+  emptyImage,
+  {palette: ['ff0000']},
+  'Loss',
+  false
+);
+
+var layerAOI = ui.Map.Layer(
+  emptyImage,
+  {palette: ['ffff00']},
+  'AOI not drawn',
+  false
+);
+
+Map.layers().reset([
+  layerP1Main,
+  layerP2Main,
+  layerDelta,
+  layerGain,
+  layerLoss,
+  layerAOI
+]);
+
+layerP1Main.setOpacity(1.0);
+layerP2Main.setOpacity(0.65);
+
+
+// =====================================================
+// MODULE 05 — HELPER FUNCTIONS
+// =====================================================
+
+function setBasemap() {
+  if (useSatelliteBasemap) {
+    Map.setOptions('SATELLITE');
+  } else {
+    Map.setOptions('ROADMAP');
+  }
+}
+
+function parseNumberOrDefault(value, fallback) {
+  var parsed = parseFloat(value);
+  if (isNaN(parsed)) return fallback;
+  return parsed;
+}
+
+function updateControlState() {
+  var comparable = canCompareProducts();
+
+  if (comparable) {
+    modeLabel.setValue(
+      'Mode: comparable. P1 and P2 use the same ALOS product.'
+    );
+  } else {
+    modeLabel.setValue(
+      'Mode: independent overlay. Compare tools activate when P1 and P2 use the same comparable product.'
+    );
+  }
+}
+
+function markNeedsBuild() {
+  statusLabel.setValue(
+    'Settings changed. Click "Build / Refresh ALOS Scenes" to rebuild.'
+  );
+}
+
+function clearCompareLayers() {
+  layerDelta.setEeObject(emptyImage);
+  layerGain.setEeObject(emptyImage);
+  layerLoss.setEeObject(emptyImage);
+
+  layerDelta.setName('Delta P2 - P1');
+  layerGain.setName('Gain');
+  layerLoss.setName('Loss');
+}
+
+function updateAoiLayer() {
+  activeRoi = getActiveAoi();
+
+  if (!activeRoi) {
+    layerAOI.setEeObject(emptyImage);
+    layerAOI.setName('AOI not drawn');
+    layerAOI.setShown(false);
+    return false;
+  }
+
+  layerAOI.setEeObject(makeAoiOutline(activeRoi));
+  layerAOI.setVisParams({palette: ['ffff00']});
+  layerAOI.setName('Active AOI Outline');
+  layerAOI.setShown(true);
+
+  return true;
+}
+
+
+// =====================================================
+// MODULE 06 — BUILD FUNCTION PLACEHOLDER
+// Part 2 and Part 3 will fill this with actual ALOS logic.
+// =====================================================
+
+function buildSelectedScenes() {
+  updateAoiLayer();
+
+p1Year = p1YearSelect.getValue();
+p2Year = p2YearSelect.getValue();
+
+if (!p1Year || !p2Year) {
+  statusLabel.setValue('Select both P1 and P2 years before building.');
+  return;
+}
+
+  p1Year = p1YearSelect.getValue();
+  p2Year = p2YearSelect.getValue();
+
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  lowlandThresholdMeters = parseNumberOrDefault(
+    lowlandBox.getValue(),
+    lowlandThresholdMeters
+  );
+
+  shorelineLowerMeters = parseNumberOrDefault(
+    shorelineLowerBox.getValue(),
+    shorelineLowerMeters
+  );
+
+  shorelineUpperMeters = parseNumberOrDefault(
+    shorelineUpperBox.getValue(),
+    shorelineUpperMeters
+  );
+
+  clearCompareLayers();
+  updateControlState();
+
+  statusLabel.setValue(
+    'Part 1 UI built. ALOS data engine attaches in Part 2/3.'
+  );
+
+  p1Info.setValue(
+    'P1 selected: ' + p1Product + ' | Year: ' + p1Year
+  );
+
+  p2Info.setValue(
+    'P2 selected: ' + p2Product + ' | Year: ' + p2Year
+  );
+}
+
+
+// =====================================================
+// MODULE 07 — UI PANEL
+// =====================================================
+
+var panel = ui.Panel({
+  style: {
+    width: '410px',
+    padding: '10px'
+  }
+});
+
+ui.root.insert(0, panel);
+
+panel.add(ui.Label({
+  value: PROJECT_NAME,
+  style: {
+    fontSize: '16px',
+    fontWeight: 'bold',
+    margin: '0 0 6px 0'
+  }
+}));
+
+panel.add(ui.Label({
+  value: 'Draw an AOI or use the default test ROI. Select independent P1/P2 ALOS radar or terrain products, then build scenes.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+var statusLabel = ui.Label({
+  value: 'Status: Part 1 foundation loaded. Part 2 will attach ALOS SAR.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    margin: '8px 0'
+  }
+});
+
+panel.add(statusLabel);
+
+var modeLabel = ui.Label({
+  value: 'Mode: waiting for selection.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    margin: '0 0 8px 0'
+  }
+});
+
+panel.add(modeLabel);
+
+var buildBtn = ui.Button({
+  label: 'Build / Refresh ALOS Scenes',
+  onClick: buildSelectedScenes,
+  style: {stretch: 'horizontal'}
+});
+
+panel.add(buildBtn);
+
+var clearBtn = ui.Button({
+  label: 'Clear Drawn AOI',
+  onClick: function() {
+    resetDrawingLayer();
+
+    activeRoi = null;
+    p1Scene = null;
+    p2Scene = null;
+
+    layerAOI.setEeObject(emptyImage);
+    layerAOI.setName('AOI not drawn');
+    layerAOI.setShown(false);
+
+    layerP1Main.setEeObject(emptyImage);
+    layerP1Main.setName('P1 Layer not built');
+    layerP1Main.setShown(false);
+
+    layerP2Main.setEeObject(emptyImage);
+    layerP2Main.setName('P2 Layer not built');
+    layerP2Main.setShown(false);
+
+    clearCompareLayers();
+
+    statusLabel.setValue('AOI cleared. Current map view preserved. Draw a new rectangle or polygon.');
+    p1Info.setValue('P1 not built yet.');
+    p2Info.setValue('P2 not built yet.');
+  },
+  style: {stretch: 'horizontal'}
+});
+
+panel.add(clearBtn);
+
+
+// =====================================================
+// MODULE 08 — BASEMAP CONTROLS
+// =====================================================
+
+panel.add(ui.Label({
+  value: 'Map Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+var basemapCheckbox = ui.Checkbox({
+  label: 'Use satellite basemap',
+  value: true,
+  onChange: function(v) {
+    useSatelliteBasemap = v;
+    setBasemap();
+  }
+});
+
+panel.add(basemapCheckbox);
+
+
+// =====================================================
+// MODULE 08B — ADVANCED TOOLS PANEL TOGGLE
+// =====================================================
+
+var advancedToolsShown = false;
+
+var advancedToggleBtn = ui.Button({
+  label: 'Show Advanced Tools',
+  style: {stretch: 'horizontal'},
+  onClick: function() {
+    advancedToolsShown = !advancedToolsShown;
+
+    advancedPanel.style().set('shown', advancedToolsShown);
+
+    advancedToggleBtn.setLabel(
+      advancedToolsShown ? 'Hide Advanced Tools' : 'Show Advanced Tools'
+    );
+  }
+});
+
+panel.add(advancedToggleBtn);
+
+var advancedPanel = ui.Panel({
+  style: {
+    shown: false,
+    padding: '6px 0 0 0'
+  }
+});
+
+panel.add(advancedPanel);
+
+
+// =====================================================
+// MODULE 09 — P1 CONTROLS
+// =====================================================
+
+panel.add(ui.Label({
+  value: 'Period 1 Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+panel.add(ui.Label('P1 Product'));
+
+var p1ProductSelect = ui.Select({
+  items: PRODUCT_OPTIONS,
+  value: p1Product,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    p1Product = v;
+    updateControlState();
+    markNeedsBuild();
+  }
+});
+
+panel.add(p1ProductSelect);
+
+panel.add(ui.Label('P1 Year'));
+
+var p1YearSelect = ui.Select({
+  items: availableYears,
+  value: p1Year,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    p1Year = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p1YearSelect);
+
+panel.add(ui.Label('P1 Opacity'));
+
+var p1OpacitySlider = ui.Slider({
+  min: 0,
+  max: 1,
+  value: 1.0,
+  step: 0.05,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    layerP1Main.setOpacity(v);
+  }
+});
+
+panel.add(p1OpacitySlider);
+
+var p1Info = ui.Label({
+  value: 'P1 not built yet.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    whiteSpace: 'pre-wrap'
+  }
+});
+
+panel.add(p1Info);
+
+
+// =====================================================
+// MODULE 10 — P2 CONTROLS
+// =====================================================
+
+panel.add(ui.Label({
+  value: 'Period 2 Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+panel.add(ui.Label('P2 Product'));
+
+var p2ProductSelect = ui.Select({
+  items: PRODUCT_OPTIONS,
+  value: p2Product,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    p2Product = v;
+    updateControlState();
+    markNeedsBuild();
+  }
+});
+
+panel.add(p2ProductSelect);
+
+panel.add(ui.Label('P2 Year'));
+
+var p2YearSelect = ui.Select({
+  items: availableYears,
+  value: p2Year,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    p2Year = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p2YearSelect);
+
+panel.add(ui.Label('P2 Opacity'));
+
+var p2OpacitySlider = ui.Slider({
+  min: 0,
+  max: 1,
+  value: 0.65,
+  step: 0.05,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    layerP2Main.setOpacity(v);
+  }
+});
+
+panel.add(p2OpacitySlider);
+
+var p2Info = ui.Label({
+  value: 'P2 not built yet.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    whiteSpace: 'pre-wrap'
+  }
+});
+
+panel.add(p2Info);
+
+
+// =====================================================
+// MODULE 11 — TERRAIN ELEVATION FILTER CONTROLS
+// =====================================================
+
+advancedPanel.add(ui.Label({
+  value: 'Terrain Elevation Filters',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+advancedPanel.add(ui.Label({
+  value:
+    'These filters apply to both P1 and P2 terrain mask products.\n' +
+    'Use layer visibility and opacity to isolate one period at a time.\n' +
+    'Defaults are useful for Great Salt Lake testing only.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+advancedPanel.add(ui.Label('Lowland Mask: show terrain at or below this elevation (m)'));
+
+var lowlandBox = ui.Textbox({
+  value: String(lowlandThresholdMeters),
+  placeholder: 'Example: 1290',
+  style: {stretch: 'horizontal'},
+  onChange: markNeedsBuild
+});
+
+advancedPanel.add(lowlandBox);
+
+advancedPanel.add(ui.Label('Elevation Range Mask: minimum elevation to include (m)'));
+
+var shorelineLowerBox = ui.Textbox({
+  value: String(shorelineLowerMeters),
+  placeholder: 'Example: 1285',
+  style: {stretch: 'horizontal'},
+  onChange: markNeedsBuild
+});
+
+advancedPanel.add(shorelineLowerBox);
+
+advancedPanel.add(ui.Label('Elevation Range Mask: maximum elevation to include (m)'));
+
+var shorelineUpperBox = ui.Textbox({
+  value: String(shorelineUpperMeters),
+  placeholder: 'Example: 1290',
+  style: {stretch: 'horizontal'},
+  onChange: markNeedsBuild
+});
+
+advancedPanel.add(shorelineUpperBox);
+
+
+// =====================================================
+// MODULE 12 — COMPARE PLACEHOLDERS
+// =====================================================
+
+panel.add(ui.Label({
+  value: 'Compare / Export Tools',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+var compareBtn = ui.Button({
+  label: 'Compare P2 - P1',
+  onClick: function() {
+    statusLabel.setValue('Compare engine attaches in later part.');
+  },
+  style: {stretch: 'horizontal'}
+});
+
+panel.add(compareBtn);
+
+var exportBtn = ui.Button({
+  label: 'Create Export Task',
+  onClick: function() {
+    statusLabel.setValue('Export engine attaches in later part.');
+  },
+  style: {stretch: 'horizontal'}
+});
+
+panel.add(exportBtn);
+
+
+// =====================================================
+// MODULE 13 — INIT
+// =====================================================
+
+updateControlState();
+
+print(PROJECT_NAME + ' loaded.');
+print('Part 1 loaded: Foundation + Sentinel-style Any Scene UI architecture.');
+print('Default test AOI:', DEFAULT_TEST_AOI);
+print('Current active ROI:', activeRoi);
+print('Product options:', PRODUCT_OPTIONS);
+print('Comparable products:', COMPARABLE_PRODUCTS);
+
+// =====================================================
+// PART 2 — ALOS SAR ENGINE + DYNAMIC YEAR DETECTION
+// Corrected replacement version
+// =====================================================
+
+
+// =====================================================
+// MODULE 14 — ALOS SAR DATASETS
+// =====================================================
+
+var ALOS_SAR_OLD = 'JAXA/ALOS/PALSAR/YEARLY/SAR';
+var ALOS_SAR_EPOCH = 'JAXA/ALOS/PALSAR/YEARLY/SAR_EPOCH';
+
+var oldSar = ee.ImageCollection(ALOS_SAR_OLD);
+var epochSar = ee.ImageCollection(ALOS_SAR_EPOCH);
+
+var mergedAlosCollection = oldSar.merge(epochSar);
+
+
+// =====================================================
+// MODULE 15 — AOI OUTLINE DISPLAY FIX
+// Any Scene AOI version — no camera movement
+// =====================================================
+
+function makeAoiOutline(geometry) {
+  return ee.Image().byte().paint({
+    featureCollection: ee.FeatureCollection([ee.Feature(geometry)]),
+    color: 1,
+    width: 3
+  });
+}
+
+function updateAoiLayerFixed() {
+  activeRoi = getActiveAoi();
+
+  if (!activeRoi) {
+    layerAOI.setEeObject(emptyImage);
+    layerAOI.setName('AOI not drawn');
+    layerAOI.setShown(false);
+    return false;
+  }
+
+  layerAOI.setEeObject(makeAoiOutline(activeRoi));
+  layerAOI.setVisParams({palette: ['ffff00']});
+  layerAOI.setName('Active AOI Outline');
+  layerAOI.setShown(true);
+
+  return true;
+}
+
+
+// =====================================================
+// MODULE 16 — DYNAMIC YEAR DETECTION
+// =====================================================
+
+function getCollectionYears(collection) {
+  return ee.List(collection.aggregate_array('system:time_start'))
+    .map(function(t) {
+      return ee.Date(t).get('year');
+    })
+    .distinct()
+    .sort();
+}
+
+function updateYearSelectorsFromCollection() {
+  getCollectionYears(mergedAlosCollection).evaluate(function(yearList) {
+    var yearStrings = yearList.map(function(y) {
+      return String(y);
+    });
+
+    availableYears = yearStrings;
+
+    p1YearSelect.items().reset(yearStrings);
+    p2YearSelect.items().reset(yearStrings);
+
+    var defaultP1 = yearStrings.indexOf('2018') !== -1
+      ? '2018'
+      : yearStrings[0];
+
+    var defaultP2 = yearStrings.indexOf('2024') !== -1
+      ? '2024'
+      : yearStrings[yearStrings.length - 1];
+
+    p1YearSelect.setValue(defaultP1, false);
+    p2YearSelect.setValue(defaultP2, false);
+
+    p1Year = defaultP1;
+    p2Year = defaultP2;
+
+    statusLabel.setValue(
+      'Status: Dynamic ALOS years loaded | ' +
+      yearStrings[0] + '–' + yearStrings[yearStrings.length - 1]
+    );
+
+    print('Dynamic ALOS years detected:', yearStrings);
+  });
+}
+
+
+// =====================================================
+// MODULE 17 — ALOS COLLECTION ROUTING
+// =====================================================
+
+function getAlosCollectionByYear(yearString) {
+  var year = parseInt(yearString, 10);
+
+  if (year >= 2007 && year <= 2010) {
+    return oldSar;
+  }
+
+  if (year >= 2015) {
+    return epochSar;
+  }
+
+  throw new Error('Selected year is outside supported ALOS range: ' + yearString);
+}
+
+function getAlosRawImage(yearString, roi) {
+  var year = parseInt(yearString, 10);
+
+  var start = ee.Date.fromYMD(year, 1, 1);
+  var end = ee.Date.fromYMD(year + 1, 1, 1);
+
+  var collection = getAlosCollectionByYear(yearString)
+    .filterDate(start, end)
+    .filterBounds(roi);
+
+  var image = ee.Image(collection.first()).clip(roi);
+
+  return image.set({
+    selected_year: yearString,
+    system_name: 'ALOS PALSAR Annual SAR'
+  });
+}
+
+
+// =====================================================
+// MODULE 18 — HH / HV EXTRACTION
+// =====================================================
+
+function getHH(image) {
+  return image.select('HH').rename('HH');
+}
+
+function getHV(image) {
+  return image.select('HV').rename('HV');
+}
+
+
+// =====================================================
+// MODULE 19 — RADAR dB CONVERSION
+// =====================================================
+
+// ALOS PALSAR annual mosaic calibration:
+// gamma0_dB = 10 * log10(DN^2) - 83
+
+function toDB(dnImage) {
+  return dnImage.pow(2).log10().multiply(10).subtract(83);
+}
+
+
+// =====================================================
+// MODULE 20 — RADAR STACK BUILDER
+// =====================================================
+
+function buildAlosRadarStack(yearString, roi) {
+  var raw = getAlosRawImage(yearString, roi);
+
+  var hh = getHH(raw);
+  var hv = getHV(raw);
+
+  var hhDB = toDB(hh).rename('HH_dB');
+  var hvDB = toDB(hv).rename('HV_dB');
+
+  var hhMinusHv = hhDB
+    .subtract(hvDB)
+    .rename('HH_minus_HV_dB');
+
+  var hhDivHv = hh
+    .divide(hv)
+    .rename('HH_div_HV_linear');
+
+  return raw
+    .addBands(hhDB)
+    .addBands(hvDB)
+    .addBands(hhMinusHv)
+    .addBands(hhDivHv)
+    .set({
+      selected_year: yearString,
+      system_name: 'ALOS PALSAR Processed Radar Stack'
+    });
+}
+
+
+// =====================================================
+// MODULE 21 — RADAR PRODUCT VIEW BUILDER
+// =====================================================
+
+function getRadarView(scene, productName) {
+  if (productName === 'HH Backscatter') {
+    return {
+      image: scene.select('HH_dB'),
+      vis: VIS['HH Backscatter']
+    };
+  }
+
+  if (productName === 'HV Backscatter') {
+    return {
+      image: scene.select('HV_dB'),
+      vis: VIS['HV Backscatter']
+    };
+  }
+
+  if (productName === 'HH/HV Ratio') {
+    return {
+      image: scene.select('HH_minus_HV_dB'),
+      vis: VIS['HH/HV Ratio']
+    };
+  }
+
+  if (productName === 'Radar RGB Composite') {
+    return {
+      image: scene.select(['HH_dB', 'HV_dB', 'HH_minus_HV_dB']),
+      vis: VIS['Radar RGB Composite']
+    };
+  }
+
+  return {
+    image: emptyImage,
+    vis: {}
+  };
+}
+
+
+// =====================================================
+// MODULE 22 — RADAR LAYER UPDATE HELPERS
+// =====================================================
+
+function updateRadarLayer(periodName, scene, productName, layerObj, yearString) {
+  var view = getRadarView(scene, productName);
+
+  layerObj.setEeObject(view.image);
+  layerObj.setVisParams(view.vis);
+  layerObj.setName(periodName + ' ' + productName + ' | ALOS ' + yearString);
+  layerObj.setShown(true);
+}
+
+function updateRadarInfoLabels() {
+  if (isRadarProduct(p1Product)) {
+    p1Info.setValue(
+      'P1: ALOS SAR | ' +
+      p1Product +
+      ' | Year: ' + p1Year +
+      ' | Scale: 25 m'
+    );
+  }
+
+  if (isRadarProduct(p2Product)) {
+    p2Info.setValue(
+      'P2: ALOS SAR | ' +
+      p2Product +
+      ' | Year: ' + p2Year +
+      ' | Scale: 25 m'
+    );
+  }
+}
+
+
+// =====================================================
+// MODULE 23 — MAIN BUILD FUNCTION WITH SAR SUPPORT
+// Terrain support attaches in Part 3.
+// Any Scene AOI version
+// =====================================================
+
+buildSelectedScenes = function() {
+  activeRoi = getActiveAoi();
+
+  if (!activeRoi) {
+    statusLabel.setValue('Draw one rectangle or polygon AOI before building scenes.');
+    return;
+  }
+
+  p1Year = p1YearSelect.getValue();
+  p2Year = p2YearSelect.getValue();
+
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  lowlandThresholdMeters = parseNumberOrDefault(
+    lowlandBox.getValue(),
+    lowlandThresholdMeters
+  );
+
+  shorelineLowerMeters = parseNumberOrDefault(
+    shorelineLowerBox.getValue(),
+    shorelineLowerMeters
+  );
+
+  shorelineUpperMeters = parseNumberOrDefault(
+    shorelineUpperBox.getValue(),
+    shorelineUpperMeters
+  );
+
+  setBasemap();
+  clearCompareLayers();
+  updateControlState();
+
+  if (!updateAoiLayerFixed()) {
+    statusLabel.setValue('Draw one rectangle or polygon AOI before building scenes.');
+    return;
+  }
+
+  statusLabel.setValue('Building selected ALOS scenes...');
+
+  if (isRadarProduct(p1Product)) {
+    p1Scene = buildAlosRadarStack(p1Year, activeRoi);
+    updateRadarLayer('P1', p1Scene, p1Product, layerP1Main, p1Year);
+  } else {
+    layerP1Main.setEeObject(emptyImage);
+    layerP1Main.setName('P1 terrain product waits for Part 3');
+    layerP1Main.setShown(false);
+
+    p1Info.setValue(
+      'P1 selected terrain product: ' + p1Product +
+      '. Terrain engine attaches in Part 3.'
+    );
+  }
+
+  if (isRadarProduct(p2Product)) {
+    p2Scene = buildAlosRadarStack(p2Year, activeRoi);
+    updateRadarLayer('P2', p2Scene, p2Product, layerP2Main, p2Year);
+  } else {
+    layerP2Main.setEeObject(emptyImage);
+    layerP2Main.setName('P2 terrain product waits for Part 3');
+    layerP2Main.setShown(false);
+
+    p2Info.setValue(
+      'P2 selected terrain product: ' + p2Product +
+      '. Terrain engine attaches in Part 3.'
+    );
+  }
+
+  updateRadarInfoLabels();
+
+  statusLabel.setValue(
+    'Status: ALOS SAR build complete. P1/P2 radar layers are independent.'
+  );
+};
+
+
+// =====================================================
+// MODULE 24 — RADAR DELTA PREVIEW
+// =====================================================
+
+function previewRadarDelta() {
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  p1Year = p1YearSelect.getValue();
+  p2Year = p2YearSelect.getValue();
+
+  if (!canCompareProducts()) {
+    statusLabel.setValue(
+      'Compare requires P1 and P2 to use the same comparable product.'
+    );
+    return;
+  }
+
+  if (!isRadarProduct(p1Product)) {
+    statusLabel.setValue(
+      'Radar delta preview currently supports radar products only. Terrain compare attaches later.'
+    );
+    return;
+  }
+
+  if (p1Product === 'Radar RGB Composite') {
+    statusLabel.setValue(
+      'Delta preview is not available for Radar RGB Composite.'
+    );
+    return;
+  }
+
+  activeRoi = getActiveAoi();
+
+  var s1 = buildAlosRadarStack(p1Year, activeRoi);
+  var s2 = buildAlosRadarStack(p2Year, activeRoi);
+
+  var bandName = null;
+
+  if (p1Product === 'HH Backscatter') bandName = 'HH_dB';
+  if (p1Product === 'HV Backscatter') bandName = 'HV_dB';
+  if (p1Product === 'HH/HV Ratio') bandName = 'HH_minus_HV_dB';
+
+  var delta = s2.select(bandName)
+    .subtract(s1.select(bandName))
+    .rename('DELTA_P2_minus_P1');
+
+  layerDelta.setEeObject(delta);
+  layerDelta.setVisParams({
+    min: -5,
+    max: 5,
+    palette: ['ff00ff', '000000', '00ffff']
+  });
+
+  layerDelta.setName(
+    'Delta ' + p1Product + ' | ' + p2Year + ' - ' + p1Year
+  );
+
+  layerDelta.setShown(true);
+
+  statusLabel.setValue(
+    'Radar delta preview built: ' +
+    p1Product +
+    ' | P2 - P1.'
+  );
+}
+
+
+// =====================================================
+// MODULE 25 — REWIRE BUTTONS AFTER OVERRIDE
+// Critical fix: button must call newest functions.
+// Any Scene AOI version
+// =====================================================
+
+buildBtn.onClick(buildSelectedScenes);
+compareBtn.onClick(previewRadarDelta);
+
+clearBtn.onClick(function() {
+  resetDrawingLayer();
+
+  activeRoi = null;
+  p1Scene = null;
+  p2Scene = null;
+
+  layerAOI.setEeObject(emptyImage);
+  layerAOI.setName('AOI not drawn');
+  layerAOI.setShown(false);
+
+  layerP1Main.setEeObject(emptyImage);
+  layerP1Main.setName('P1 Layer not built');
+  layerP1Main.setShown(false);
+
+  layerP2Main.setEeObject(emptyImage);
+  layerP2Main.setName('P2 Layer not built');
+  layerP2Main.setShown(false);
+
+  clearCompareLayers();
+
+  statusLabel.setValue('AOI cleared. Current map view preserved. Draw a new rectangle or polygon.');
+  p1Info.setValue('P1 not built yet.');
+  p2Info.setValue('P2 not built yet.');
+});
+
+
+// =====================================================
+// MODULE 26 — INIT PART 2
+// Any Scene AOI version
+// =====================================================
+
+updateYearSelectorsFromCollection();
+
+print('Part 2 loaded: corrected ALOS SAR engine + dynamic year detection.');
+print('ALOS old SAR collection:', oldSar);
+print('ALOS SAR_EPOCH collection:', epochSar);
+print('Merged ALOS years:', getCollectionYears(mergedAlosCollection));
+
+
+// =====================================================
+// PART 3 — ALOS AW3D30 TERRAIN ENGINE
+// Full terrain integration into P1/P2 Any Scene architecture
+// =====================================================
+
+
+// =====================================================
+// MODULE 27 — ALOS AW3D30 DATASET
+// =====================================================
+
+var ALOS_AW3D30 = 'JAXA/ALOS/AW3D30/V4_1';
+
+
+// =====================================================
+// MODULE 28 — TERRAIN STACK BUILDER
+// Generic-location terrain version
+// =====================================================
+
+function buildAw3d30TerrainStack(roi) {
+  var aw3d = ee.ImageCollection(ALOS_AW3D30)
+    .filterBounds(roi)
+    .mosaic()
+    .clip(roi);
+
+  var dsm = aw3d.select('DSM').rename('DSM_m');
+
+  var terrain = ee.Terrain.products(dsm);
+
+  var slope = terrain.select('slope').rename('Slope_deg');
+  var aspect = terrain.select('aspect').rename('Aspect_deg');
+
+  // Stronger hillshade built from terrain slope/aspect.
+  // This is normalized 0–1 so it displays consistently across locations.
+  var hillshadeRaw = ee.Terrain.hillshade(dsm, 315, 45).rename('Hillshade_raw');
+
+  var hillshade = hillshadeRaw
+    .unitScale(50, 220)
+    .clamp(0, 1)
+    .rename('Hillshade');
+
+  // Generic elevation classes by broad 250 m intervals.
+  // This avoids hardcoding Great Salt Lake-specific elevation bins.
+  var elevationClasses = ee.Image(0)
+    .where(dsm.lt(0), 1)
+    .where(dsm.gte(0).and(dsm.lt(250)), 2)
+    .where(dsm.gte(250).and(dsm.lt(500)), 3)
+    .where(dsm.gte(500).and(dsm.lt(750)), 4)
+    .where(dsm.gte(750).and(dsm.lt(1000)), 5)
+    .where(dsm.gte(1000).and(dsm.lt(1250)), 6)
+    .where(dsm.gte(1250).and(dsm.lt(1500)), 7)
+    .where(dsm.gte(1500).and(dsm.lt(2000)), 8)
+    .where(dsm.gte(2000).and(dsm.lt(3000)), 9)
+    .where(dsm.gte(3000), 10)
+    .rename('Elevation_Classes');
+
+  var lowlandMask = dsm
+    .lte(lowlandThresholdMeters)
+    .selfMask()
+    .rename('Lowland_Elevation_Mask');
+
+  var minElev = Math.min(shorelineLowerMeters, shorelineUpperMeters);
+  var maxElev = Math.max(shorelineLowerMeters, shorelineUpperMeters);
+
+  var elevationRangeMask = dsm
+    .gte(minElev)
+    .and(dsm.lte(maxElev))
+    .selfMask()
+    .rename('Elevation_Range_Mask');
+
+  return dsm
+    .addBands(slope)
+    .addBands(aspect)
+    .addBands(hillshade)
+    .addBands(elevationClasses)
+    .addBands(lowlandMask)
+    .addBands(elevationRangeMask)
+    .set({
+      system_name: 'ALOS AW3D30 Terrain Stack',
+      note: 'DSM is a digital surface model, not a bare-earth DEM.'
+    });
+}
+
+
+// =====================================================
+// MODULE 29 — TERRAIN PRODUCT VIEW BUILDER
+// =====================================================
+
+function getTerrainView(scene, productName) {
+  if (productName === 'DSM Elevation') {
+    return {
+      image: scene.select('DSM_m'),
+      vis: VIS['DSM Elevation']
+    };
+  }
+
+  if (productName === 'Slope') {
+    return {
+      image: scene.select('Slope_deg'),
+      vis: VIS['Slope']
+    };
+  }
+
+  if (productName === 'Hillshade') {
+    return {
+      image: scene.select('Hillshade'),
+      vis: VIS['Hillshade']
+    };
+  }
+
+  if (productName === 'Elevation Classes') {
+    return {
+      image: scene.select('Elevation_Classes'),
+      vis: VIS['Elevation Classes']
+    };
+  }
+
+  if (productName === 'Lowland Elevation Mask') {
+    return {
+      image: scene.select('Lowland_Elevation_Mask'),
+      vis: VIS['Lowland Elevation Mask']
+    };
+  }
+
+  if (productName === 'Elevation Range Mask') {
+    return {
+      image: scene.select('Elevation_Range_Mask'),
+      vis: VIS['Elevation Range Mask']
+    };
+  }
+
+  return {
+    image: emptyImage,
+    vis: {}
+  };
+}
+
+
+// =====================================================
+// MODULE 30 — TERRAIN LAYER UPDATE HELPERS
+// =====================================================
+
+function updateTerrainLayer(periodName, scene, productName, layerObj) {
+  var view = getTerrainView(scene, productName);
+
+  layerObj.setEeObject(view.image);
+  layerObj.setVisParams(view.vis);
+  layerObj.setName(periodName + ' ' + productName + ' | ALOS AW3D30');
+  layerObj.setShown(true);
+}
+
+function updateTerrainInfoLabel(periodName, productName, labelObj) {
+  var minElev = Math.min(shorelineLowerMeters, shorelineUpperMeters);
+  var maxElev = Math.max(shorelineLowerMeters, shorelineUpperMeters);
+
+  labelObj.setValue(
+    periodName + ': ALOS AW3D30 | ' +
+    productName +
+    ' | DSM-derived terrain | Scale: ~30 m\n' +
+    'Lowland Mask: elevation ≤ ' + lowlandThresholdMeters + ' m\n' +
+    'Elevation Range Mask: ' + minElev + '–' + maxElev + ' m'
+  );
+}
+
+
+// =====================================================
+// MODULE 31 — MIXED PRODUCT BUILD ENGINE
+// Any Scene AOI version
+// Supports:
+// - P1 radar / P2 radar
+// - P1 terrain / P2 terrain
+// - P1 radar / P2 terrain
+// - P1 terrain / P2 radar
+// =====================================================
+
+buildSelectedScenes = function() {
+  activeRoi = getActiveAoi();
+
+  if (!activeRoi) {
+    statusLabel.setValue('Draw one rectangle or polygon AOI before building scenes.');
+    return;
+  }
+
+  p1Year = p1YearSelect.getValue();
+  p2Year = p2YearSelect.getValue();
+
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  lowlandThresholdMeters = parseNumberOrDefault(
+    lowlandBox.getValue(),
+    lowlandThresholdMeters
+  );
+
+  shorelineLowerMeters = parseNumberOrDefault(
+    shorelineLowerBox.getValue(),
+    shorelineLowerMeters
+  );
+
+  shorelineUpperMeters = parseNumberOrDefault(
+    shorelineUpperBox.getValue(),
+    shorelineUpperMeters
+  );
+
+  setBasemap();
+  clearCompareLayers();
+  updateControlState();
+
+  if (!updateAoiLayerFixed()) {
+    statusLabel.setValue('Draw one rectangle or polygon AOI before building scenes.');
+    return;
+  }
+
+  statusLabel.setValue('Building selected ALOS radar/terrain scenes...');
+
+  var terrainStack = buildAw3d30TerrainStack(activeRoi);
+
+  if (isRadarProduct(p1Product)) {
+    p1Scene = buildAlosRadarStack(p1Year, activeRoi);
+    updateRadarLayer('P1', p1Scene, p1Product, layerP1Main, p1Year);
+    p1Info.setValue(
+      'P1: ALOS SAR | ' +
+      p1Product +
+      ' | Year: ' + p1Year +
+      ' | Scale: 25 m'
+    );
+  }
+
+  if (isTerrainProduct(p1Product)) {
+    p1Scene = terrainStack;
+    updateTerrainLayer('P1', p1Scene, p1Product, layerP1Main);
+    updateTerrainInfoLabel('P1', p1Product, p1Info);
+  }
+
+  if (isRadarProduct(p2Product)) {
+    p2Scene = buildAlosRadarStack(p2Year, activeRoi);
+    updateRadarLayer('P2', p2Scene, p2Product, layerP2Main, p2Year);
+    p2Info.setValue(
+      'P2: ALOS SAR | ' +
+      p2Product +
+      ' | Year: ' + p2Year +
+      ' | Scale: 25 m'
+    );
+  }
+
+  if (isTerrainProduct(p2Product)) {
+    p2Scene = terrainStack;
+    updateTerrainLayer('P2', p2Scene, p2Product, layerP2Main);
+    updateTerrainInfoLabel('P2', p2Product, p2Info);
+  }
+
+  statusLabel.setValue(
+    'Status: ALOS radar/terrain build complete. P1/P2 layers are independent.'
+  );
+};
+
+
+// =====================================================
+// MODULE 32 — TERRAIN DELTA / COMPARE SUPPORT
+// =====================================================
+
+function getComparableBandName(productName) {
+  if (productName === 'HH Backscatter') return 'HH_dB';
+  if (productName === 'HV Backscatter') return 'HV_dB';
+  if (productName === 'HH/HV Ratio') return 'HH_minus_HV_dB';
+
+  if (productName === 'DSM Elevation') return 'DSM_m';
+  if (productName === 'Slope') return 'Slope_deg';
+  if (productName === 'Elevation Classes') return 'Elevation_Classes';
+  if (productName === 'Lowland Elevation Mask') return 'Lowland_Elevation_Mask';
+  if (productName === 'Elevation Range Mask') return 'Elevation_Range_Mask';
+
+  return null;
+}
+
+function buildComparableScene(productName, yearString, roi) {
+  if (isRadarProduct(productName)) {
+    return buildAlosRadarStack(yearString, roi);
+  }
+
+  if (isTerrainProduct(productName)) {
+    return buildAw3d30TerrainStack(roi);
+  }
+
+  return emptyImage;
+}
+
+function previewAlosDelta() {
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  p1Year = p1YearSelect.getValue();
+  p2Year = p2YearSelect.getValue();
+
+  lowlandThresholdMeters = parseNumberOrDefault(
+    lowlandBox.getValue(),
+    lowlandThresholdMeters
+  );
+
+  shorelineLowerMeters = parseNumberOrDefault(
+    shorelineLowerBox.getValue(),
+    shorelineLowerMeters
+  );
+
+  shorelineUpperMeters = parseNumberOrDefault(
+    shorelineUpperBox.getValue(),
+    shorelineUpperMeters
+  );
+
+  if (!canCompareProducts()) {
+    statusLabel.setValue(
+      'Compare requires P1 and P2 to use the same comparable product.'
+    );
+    return;
+  }
+
+  var bandName = getComparableBandName(p1Product);
+
+  if (!bandName) {
+    statusLabel.setValue('Delta preview is not available for this product.');
+    return;
+  }
+
+  activeRoi = getActiveAoi();
+
+  var s1 = buildComparableScene(p1Product, p1Year, activeRoi);
+  var s2 = buildComparableScene(p2Product, p2Year, activeRoi);
+
+  var delta = s2.select(bandName)
+    .subtract(s1.select(bandName))
+    .rename('DELTA_P2_minus_P1');
+
+  var deltaVis = {
+    min: -5,
+    max: 5,
+    palette: ['ff00ff', '000000', '00ffff']
+  };
+
+  if (
+    p1Product === 'Elevation Classes' ||
+    p1Product === 'Lowland Elevation Mask' ||
+    p1Product === 'Elevation Range Mask'
+  ) {
+    deltaVis = {
+      min: -1,
+      max: 1,
+      palette: ['ff00ff', '000000', '00ffff']
+    };
+  }
+
+  layerDelta.setEeObject(delta);
+  layerDelta.setVisParams(deltaVis);
+  layerDelta.setName('Delta ' + p1Product + ' | P2 - P1');
+  layerDelta.setShown(true);
+
+  statusLabel.setValue('Delta preview built: ' + p1Product + ' | P2 - P1.');
+}
+
+
+// =====================================================
+// MODULE 33 — REWIRE BUTTONS AFTER TERRAIN OVERRIDE
+// =====================================================
+
+buildBtn.onClick(buildSelectedScenes);
+compareBtn.onClick(previewAlosDelta);
+
+
+// =====================================================
+// MODULE 34 — PART 3 DIAGNOSTICS
+// =====================================================
+
+print('Part 3 loaded: ALOS AW3D30 terrain engine integrated.');
+print('AW3D30 dataset:', ALOS_AW3D30);
+print('Terrain products enabled:', TERRAIN_PRODUCTS);
+print('Terrain thresholds are user-adjustable through the UI.');
+
+// =====================================================
+// PART 4 — COMPARISON ENGINE
+// Delta, Gain, Loss, and smarter compare messages
+// =====================================================
+
+
+// =====================================================
+// MODULE 35 — COMPARE PRODUCT TYPE HELPERS
+// =====================================================
+
+var MASK_PRODUCTS = [
+  'Lowland Elevation Mask',
+  'Elevation Range Mask'
+];
+
+var STATIC_TERRAIN_PRODUCTS = [
+  'DSM Elevation',
+  'Slope',
+  'Hillshade',
+  'Elevation Classes'
+];
+
+function isMaskProduct(productName) {
+  return MASK_PRODUCTS.indexOf(productName) !== -1;
+}
+
+function isStaticTerrainProduct(productName) {
+  return STATIC_TERRAIN_PRODUCTS.indexOf(productName) !== -1;
+}
+
+function getCompareVis(productName) {
+  if (isMaskProduct(productName)) {
+    return {
+      min: -1,
+      max: 1,
+      palette: ['ff0000', '000000', '00ffff']
+    };
+  }
+
+  if (productName === 'DSM Elevation') {
+    return {
+      min: -20,
+      max: 20,
+      palette: ['ff00ff', '000000', '00ffff']
+    };
+  }
+
+  if (productName === 'Slope') {
+    return {
+      min: -15,
+      max: 15,
+      palette: ['ff00ff', '000000', '00ffff']
+    };
+  }
+
+  return {
+    min: -5,
+    max: 5,
+    palette: ['ff00ff', '000000', '00ffff']
+  };
+}
+
+
+// =====================================================
+// MODULE 36 — COMPARE SCENE BUILDERS
+// =====================================================
+
+function getCompareBand(productName) {
+  if (productName === 'HH Backscatter') return 'HH_dB';
+  if (productName === 'HV Backscatter') return 'HV_dB';
+  if (productName === 'HH/HV Ratio') return 'HH_minus_HV_dB';
+
+  if (productName === 'DSM Elevation') return 'DSM_m';
+  if (productName === 'Slope') return 'Slope_deg';
+  if (productName === 'Hillshade') return 'Hillshade';
+  if (productName === 'Elevation Classes') return 'Elevation_Classes';
+  if (productName === 'Lowland Elevation Mask') return 'Lowland_Elevation_Mask';
+  if (productName === 'Elevation Range Mask') return 'Elevation_Range_Mask';
+
+  return null;
+}
+
+function buildCompareScene(productName, yearString, roi) {
+  if (isRadarProduct(productName)) {
+    return buildAlosRadarStack(yearString, roi);
+  }
+
+  if (isTerrainProduct(productName)) {
+    return buildAw3d30TerrainStack(roi);
+  }
+
+  return emptyImage;
+}
+
+
+// =====================================================
+// MODULE 37 — DELTA / GAIN / LOSS BUILDER
+// =====================================================
+
+function buildDeltaGainLoss(productName, p1YearString, p2YearString, roi) {
+  var bandName = getCompareBand(productName);
+
+  var s1 = buildCompareScene(productName, p1YearString, roi);
+  var s2 = buildCompareScene(productName, p2YearString, roi);
+
+  var b1 = s1.select(bandName);
+  var b2 = s2.select(bandName);
+
+  var delta = b2.subtract(b1).rename('DELTA_P2_minus_P1');
+
+  var p1Mask;
+  var p2Mask;
+
+  if (isMaskProduct(productName)) {
+    p1Mask = b1.unmask(0).gt(0);
+    p2Mask = b2.unmask(0).gt(0);
+  } else {
+    p1Mask = b1.mask();
+    p2Mask = b2.mask();
+  }
+
+  var gain = p2Mask
+    .and(p1Mask.not())
+    .selfMask()
+    .rename('GAIN_P2_not_P1');
+
+  var loss = p1Mask
+    .and(p2Mask.not())
+    .selfMask()
+    .rename('LOSS_P1_not_P2');
+
+  return {
+    delta: delta,
+    gain: gain,
+    loss: loss,
+    bandName: bandName
+  };
+}
+
+
+// =====================================================
+// MODULE 38 — SMART COMPARE DISPLAY
+// =====================================================
+
+function runAlosComparison() {
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  p1Year = p1YearSelect.getValue();
+  p2Year = p2YearSelect.getValue();
+
+  lowlandThresholdMeters = parseNumberOrDefault(
+    lowlandBox.getValue(),
+    lowlandThresholdMeters
+  );
+
+  shorelineLowerMeters = parseNumberOrDefault(
+    shorelineLowerBox.getValue(),
+    shorelineLowerMeters
+  );
+
+  shorelineUpperMeters = parseNumberOrDefault(
+    shorelineUpperBox.getValue(),
+    shorelineUpperMeters
+  );
+
+  if (!canCompareProducts()) {
+    statusLabel.setValue(
+      'Compare requires P1 and P2 to use the same comparable product.'
+    );
+    return;
+  }
+
+  if (p1Product === 'Radar RGB Composite') {
+    statusLabel.setValue(
+      'Compare is not available for Radar RGB Composite. Use HH, HV, or HH/HV Ratio.'
+    );
+    return;
+  }
+
+  activeRoi = getActiveAoi();
+
+  var result = buildDeltaGainLoss(p1Product, p1Year, p2Year, activeRoi);
+  var compareVis = getCompareVis(p1Product);
+
+  layerDelta.setEeObject(result.delta);
+  layerDelta.setVisParams(compareVis);
+  layerDelta.setName('Delta ' + p1Product + ' | P2 - P1');
+  layerDelta.setShown(true);
+
+  layerGain.setEeObject(result.gain);
+  layerGain.setVisParams({palette: ['00ffff']});
+  layerGain.setName('Gain | ' + p1Product + ' | P2 not P1');
+  layerGain.setShown(true);
+
+  layerLoss.setEeObject(result.loss);
+  layerLoss.setVisParams({palette: ['ff0000']});
+  layerLoss.setName('Loss | ' + p1Product + ' | P1 not P2');
+  layerLoss.setShown(true);
+
+  var message = 'Compare complete: ' + p1Product + ' | P2 - P1.';
+
+  if (isRadarProduct(p1Product)) {
+    message += ' Radar delta shows backscatter change.';
+  }
+
+  if (isMaskProduct(p1Product)) {
+    message += ' Gain = cyan; Loss = red; Delta = red/black/cyan.';
+  }
+
+  if (isStaticTerrainProduct(p1Product)) {
+    message += ' Note: terrain products are static DSM-derived layers, so temporal difference may be zero unless mask thresholds or AOI differ.';
+  }
+
+  statusLabel.setValue(message);
+}
+
+
+// =====================================================
+// MODULE 39 — REWIRE COMPARE BUTTON TO PART 4 ENGINE
+// =====================================================
+
+compareBtn.onClick(runAlosComparison);
+
+
+// =====================================================
+// MODULE 40 — PART 4 DIAGNOSTICS
+// =====================================================
+
+print('Part 4 loaded: comparison engine enabled.');
+print('Mask products:', MASK_PRODUCTS);
+print('Static terrain products:', STATIC_TERRAIN_PRODUCTS);
+
+// =====================================================
+// PART 5 — RADAR + TERRAIN FUSION ENGINE
+// =====================================================
+
+
+// =====================================================
+// MODULE 41 — TERRAIN FILTER BUILDERS
+// =====================================================
+
+function buildLowlandMaskImage(terrainImage) {
+
+  return terrainImage.select('DSM_m')
+    .lte(lowlandThresholdMeters)
+    .rename('LOWLAND_FILTER')
+    .selfMask();
+}
+
+
+function buildElevationRangeMaskImage(terrainImage) {
+
+  return terrainImage.select('DSM_m')
+    .gte(shorelineLowerMeters)
+    .and(
+      terrainImage.select('DSM_m')
+        .lte(shorelineUpperMeters)
+    )
+    .rename('ELEVATION_RANGE_FILTER')
+    .selfMask();
+}
+
+
+// =====================================================
+// MODULE 42 — RADAR DELTA GENERATOR
+// =====================================================
+
+function buildRadarDelta(productName, p1YearString, p2YearString, roi) {
+
+  var p1Radar = buildAlosRadarStack(p1YearString, roi);
+  var p2Radar = buildAlosRadarStack(p2YearString, roi);
+
+  var bandName;
+
+  if (productName === 'HH Backscatter') {
+    bandName = 'HH_dB';
+  }
+
+  if (productName === 'HV Backscatter') {
+    bandName = 'HV_dB';
+  }
+
+  if (productName === 'HH/HV Ratio') {
+    bandName = 'HH_minus_HV_dB';
+  }
+
+  var delta = p2Radar.select(bandName)
+    .subtract(
+      p1Radar.select(bandName)
+    )
+    .rename('RADAR_DELTA');
+
+  return delta;
+}
+
+
+// =====================================================
+// MODULE 43 — TERRAIN-FILTERED RADAR DELTA
+// =====================================================
+
+function buildTerrainFilteredRadarDelta(
+  radarProductName,
+  filterMode,
+  p1YearString,
+  p2YearString,
+  roi
+) {
+
+  var terrainStack = buildAw3d30TerrainStack(roi);
+
+  var radarDelta = buildRadarDelta(
+    radarProductName,
+    p1YearString,
+    p2YearString,
+    roi
+  );
+
+  var terrainMask;
+
+  if (filterMode === 'LOWLAND') {
+
+    terrainMask = buildLowlandMaskImage(
+      terrainStack
+    );
+  }
+
+  if (filterMode === 'ELEVATION_RANGE') {
+
+    terrainMask = buildElevationRangeMaskImage(
+      terrainStack
+    );
+  }
+
+  var filteredDelta = radarDelta.updateMask(
+    terrainMask
+  );
+
+  return filteredDelta;
+}
+
+
+// =====================================================
+// MODULE 44 — RADAR + TERRAIN FUSION DISPLAY
+// =====================================================
+
+function runTerrainFusionAnalysis(filterMode) {
+
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  p1Year = p1YearSelect.getValue();
+  p2Year = p2YearSelect.getValue();
+
+  if (!isRadarProduct(p1Product)) {
+
+    statusLabel.setValue(
+      'Terrain Fusion requires radar products.'
+    );
+
+    return;
+  }
+
+  if (p1Product !== p2Product) {
+
+    statusLabel.setValue(
+      'Terrain Fusion requires matching P1/P2 radar products.'
+    );
+
+    return;
+  }
+
+  activeRoi = getActiveAoi();
+
+  lowlandThresholdMeters = parseNumberOrDefault(
+    lowlandBox.getValue(),
+    lowlandThresholdMeters
+  );
+
+  shorelineLowerMeters = parseNumberOrDefault(
+    shorelineLowerBox.getValue(),
+    shorelineLowerMeters
+  );
+
+  shorelineUpperMeters = parseNumberOrDefault(
+    shorelineUpperBox.getValue(),
+    shorelineUpperMeters
+  );
+
+  var filteredDelta = buildTerrainFilteredRadarDelta(
+    p1Product,
+    filterMode,
+    p1Year,
+    p2Year,
+    activeRoi
+  );
+
+  var fusionVis = {
+    min: -5,
+    max: 5,
+    palette: [
+      'ff00ff',
+      '000000',
+      '00ffff'
+    ]
+  };
+
+  layerDelta.setEeObject(filteredDelta);
+
+  layerDelta.setVisParams(fusionVis);
+
+  if (filterMode === 'LOWLAND') {
+
+    layerDelta.setName(
+      'Lowland Radar Delta | ' +
+      p1Product +
+      ' | P2 - P1'
+    );
+  }
+
+  if (filterMode === 'ELEVATION_RANGE') {
+
+    layerDelta.setName(
+      'Elevation Range Radar Delta | ' +
+      p1Product +
+      ' | P2 - P1'
+    );
+  }
+
+  layerDelta.setShown(true);
+
+  layerGain.setShown(false);
+  layerLoss.setShown(false);
+
+  var msg =
+    'Terrain Fusion complete: ' +
+    p1Product +
+    ' constrained by ' +
+    filterMode +
+    '.';
+
+  if (filterMode === 'LOWLAND') {
+
+    msg +=
+      ' Radar change shown only below elevation ceiling.';
+  }
+
+  if (filterMode === 'ELEVATION_RANGE') {
+
+    msg +=
+      ' Radar change shown only inside elevation band.';
+  }
+
+  statusLabel.setValue(msg);
+}
+
+
+// =====================================================
+// MODULE 45 — FUSION ANALYSIS BUTTONS
+// =====================================================
+
+var fusionLowlandBtn = ui.Button({
+  label: 'Radar Delta in Lowlands',
+  style: {
+    stretch: 'horizontal',
+    margin: '4px 0px'
+  }
+});
+
+fusionLowlandBtn.onClick(function() {
+
+  runTerrainFusionAnalysis('LOWLAND');
+
+});
+
+
+var fusionElevationBtn = ui.Button({
+  label: 'Radar Delta in Elevation Band',
+  style: {
+    stretch: 'horizontal',
+    margin: '4px 0px'
+  }
+});
+
+fusionElevationBtn.onClick(function() {
+
+  runTerrainFusionAnalysis('ELEVATION_RANGE');
+
+});
+
+
+// =====================================================
+// MODULE 46 — ADD FUSION BUTTONS TO UI
+// =====================================================
+
+advancedPanel.add(
+  ui.Label(
+    'Radar + Terrain Fusion Tools',
+    {
+      fontWeight: 'bold',
+      margin: '12px 0px 4px 0px'
+    }
+  )
+);
+
+advancedPanel.add(fusionLowlandBtn);
+
+advancedPanel.add(fusionElevationBtn);
+
+
+// =====================================================
+// MODULE 47 — PART 5 DIAGNOSTICS
+// =====================================================
+
+print('Part 5 loaded: terrain fusion engine enabled.');
+print('Terrain fusion modes: LOWLAND, ELEVATION_RANGE');
+
+// =====================================================
+// PART 6 — TERRAIN CONTOUR ENGINE
+// Independent minor/major contour overlays from AW3D30 DSM
+// =====================================================
+
+
+// =====================================================
+// MODULE 48 — CONTOUR SETTINGS
+// =====================================================
+
+var minorContourIntervalMeters = 10;
+var majorContourIntervalMeters = 50;
+var referenceContourMeters = 0;
+
+var contourLayerMinor = ui.Map.Layer(
+  emptyImage,
+  {palette: ['ffffff']},
+  'Minor Contours',
+  false
+);
+
+var contourLayerMajor = ui.Map.Layer(
+  emptyImage,
+  {palette: ['000000']},
+  'Major Contours',
+  false
+);
+
+var contourLayerReference = ui.Map.Layer(
+  emptyImage,
+  {palette: ['00ffff']},
+  'Reference Elevation Contour | 0 m',
+  false
+);
+
+Map.layers().add(contourLayerMinor);
+Map.layers().add(contourLayerMajor);
+Map.layers().add(contourLayerReference);
+
+
+// =====================================================
+// MODULE 49 — CONTOUR IMAGE BUILDER
+// =====================================================
+
+function buildContourImage(dsm, intervalMeters) {
+  var contour = dsm
+    .divide(intervalMeters)
+    .floor()
+    .multiply(intervalMeters);
+
+  var edges = contour
+    .subtract(contour.focal_min(1))
+    .neq(0)
+    .selfMask();
+
+  return edges.rename('CONTOURS');
+}
+
+function buildReferenceContourImage(dsm, elevationMeters) {
+  var tolerance = 0.75;
+
+  var nearElevation = dsm
+    .subtract(elevationMeters)
+    .abs()
+    .lte(tolerance);
+
+  var edge = nearElevation
+    .focal_max(1)
+    .subtract(nearElevation.focal_min(1))
+    .neq(0)
+    .selfMask();
+
+  return edge.rename('REFERENCE_CONTOUR');
+}
+
+
+// =====================================================
+// MODULE 50 — CONTOUR DISPLAY FUNCTION
+// =====================================================
+
+function buildAndDisplayContours() {
+  activeRoi = getActiveAoi();
+
+  if (!activeRoi) {
+    statusLabel.setValue('Draw one rectangle or polygon AOI before building contours.');
+    return;
+  }
+
+  minorContourIntervalMeters = parseNumberOrDefault(
+    minorContourBox.getValue(),
+    minorContourIntervalMeters
+  );
+
+  majorContourIntervalMeters = parseNumberOrDefault(
+    majorContourBox.getValue(),
+    majorContourIntervalMeters
+  );
+
+  referenceContourMeters = parseNumberOrDefault(
+    referenceContourBox.getValue(),
+    referenceContourMeters
+  );
+
+  if (minorContourIntervalMeters <= 0 || majorContourIntervalMeters <= 0) {
+    statusLabel.setValue('Contour intervals must be greater than 0 meters.');
+    return;
+  }
+
+  var terrain = buildAw3d30TerrainStack(activeRoi);
+  var dsm = terrain.select('DSM_m');
+
+  var minorContours = buildContourImage(dsm, minorContourIntervalMeters);
+  var majorContours = buildContourImage(dsm, majorContourIntervalMeters);
+  var referenceContour = buildReferenceContourImage(dsm, referenceContourMeters);
+
+  contourLayerMinor.setEeObject(minorContours);
+  contourLayerMinor.setVisParams({palette: ['ffffff']});
+  contourLayerMinor.setName('Minor Contours | ' + minorContourIntervalMeters + ' m');
+  contourLayerMinor.setShown(true);
+  contourLayerMinor.setOpacity(minorContourOpacitySlider.getValue());
+
+  contourLayerMajor.setEeObject(majorContours);
+  contourLayerMajor.setVisParams({palette: ['000000']});
+  contourLayerMajor.setName('Major Contours | ' + majorContourIntervalMeters + ' m');
+  contourLayerMajor.setShown(true);
+  contourLayerMajor.setOpacity(majorContourOpacitySlider.getValue());
+
+  contourLayerReference.setEeObject(referenceContour);
+  contourLayerReference.setVisParams({palette: ['00ffff']});
+  contourLayerReference.setName('Reference Contour | ' + referenceContourMeters + ' m');
+  contourLayerReference.setShown(true);
+  contourLayerReference.setOpacity(referenceContourOpacitySlider.getValue());
+
+  statusLabel.setValue(
+    'Contours built from AW3D30 DSM. Minor = ' +
+    minorContourIntervalMeters +
+    ' m | Major = ' +
+    majorContourIntervalMeters +
+    ' m | Reference = ' +
+    referenceContourMeters +
+    ' m.'
+  );
+}
+
+
+// =====================================================
+// MODULE 51 — CLEAR CONTOURS
+// =====================================================
+
+function clearContours() {
+  contourLayerMinor.setEeObject(emptyImage);
+  contourLayerMinor.setName('Minor Contours');
+  contourLayerMinor.setShown(false);
+
+  contourLayerMajor.setEeObject(emptyImage);
+  contourLayerMajor.setName('Major Contours');
+  contourLayerMajor.setShown(false);
+
+  contourLayerReference.setEeObject(emptyImage);
+  contourLayerReference.setName('Reference Elevation Contour');
+  contourLayerReference.setShown(false);
+
+  statusLabel.setValue('Contour overlays cleared. Current map view preserved.');
+}
+
+
+// =====================================================
+// MODULE 52 — CONTOUR UI
+// =====================================================
+
+advancedPanel.add(ui.Label({
+  value: 'Terrain Contour Tools',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0px 4px 0px'
+  }
+}));
+
+advancedPanel.add(ui.Label({
+  value:
+    'Contours are generated from AW3D30 DSM only.\n' +
+    'They are independent overlays, so you can view them over basemap, radar, delta, or terrain layers.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+advancedPanel.add(ui.Label('Minor contour interval, meters'));
+
+var minorContourBox = ui.Textbox({
+  value: String(minorContourIntervalMeters),
+  placeholder: 'Example: 10',
+  style: {stretch: 'horizontal'}
+});
+
+advancedPanel.add(minorContourBox);
+
+advancedPanel.add(ui.Label('Minor contour opacity'));
+
+var minorContourOpacitySlider = ui.Slider({
+  min: 0,
+  max: 1,
+  value: 0.75,
+  step: 0.05,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    contourLayerMinor.setOpacity(v);
+  }
+});
+
+advancedPanel.add(minorContourOpacitySlider);
+
+advancedPanel.add(ui.Label('Major contour interval, meters'));
+
+var majorContourBox = ui.Textbox({
+  value: String(majorContourIntervalMeters),
+  placeholder: 'Example: 50',
+  style: {stretch: 'horizontal'}
+});
+
+advancedPanel.add(majorContourBox);
+
+advancedPanel.add(ui.Label('Major contour opacity'));
+
+var majorContourOpacitySlider = ui.Slider({
+  min: 0,
+  max: 1,
+  value: 1.0,
+  step: 0.05,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    contourLayerMajor.setOpacity(v);
+  }
+});
+
+advancedPanel.add(majorContourOpacitySlider);
+
+var buildContoursBtn = ui.Button({
+  label: 'Build DSM Contours',
+  onClick: buildAndDisplayContours,
+  style: {stretch: 'horizontal'}
+});
+
+advancedPanel.add(ui.Label('Reference contour elevation, meters'));
+
+var referenceContourBox = ui.Textbox({
+  value: String(referenceContourMeters),
+  placeholder: 'Example: 0 for sea level',
+  style: {stretch: 'horizontal'}
+});
+
+advancedPanel.add(referenceContourBox);
+
+advancedPanel.add(ui.Label('Reference contour opacity'));
+
+var referenceContourOpacitySlider = ui.Slider({
+  min: 0,
+  max: 1,
+  value: 1.0,
+  step: 0.05,
+  style: {stretch: 'horizontal'},
+  onChange: function(v) {
+    contourLayerReference.setOpacity(v);
+  }
+});
+
+advancedPanel.add(referenceContourOpacitySlider);
+
+advancedPanel.add(buildContoursBtn);
+
+var clearContoursBtn = ui.Button({
+  label: 'Clear Contours',
+  onClick: clearContours,
+  style: {stretch: 'horizontal'}
+});
+
+advancedPanel.add(clearContoursBtn);
+
+
+// =====================================================
+// MODULE 53 — PART 6 DIAGNOSTICS
+// =====================================================
+
+print('Part 6 loaded: AW3D30 DSM contour engine enabled.');
+print('Contour layers are independent overlays.');
+
+// =====================================================
+// PART 7 — DYNAMIC STRETCH / CONTRAST ENGINE
+// AOI stretch, Window stretch, and Default reset
+// =====================================================
+
+
+// =====================================================
+// MODULE 54 — STRETCH SETTINGS
+// =====================================================
+
+var stretchPercentileLow = 2;
+var stretchPercentileHigh = 98;
+
+var lastP1View = null;
+var lastP2View = null;
+var lastDeltaImage = null;
+var lastDeltaVis = null;
+
+
+// =====================================================
+// MODULE 55 — STRETCH SUPPORT HELPERS
+// =====================================================
+
+function isStretchableProduct(productName) {
+  return [
+    'HH Backscatter',
+    'HV Backscatter',
+    'HH/HV Ratio',
+    'DSM Elevation',
+    'Slope',
+    'Hillshade'
+  ].indexOf(productName) !== -1;
+}
+
+function getPrimaryBandNameForStretch(productName) {
+  if (productName === 'HH Backscatter') return 'HH_dB';
+  if (productName === 'HV Backscatter') return 'HV_dB';
+  if (productName === 'HH/HV Ratio') return 'HH_minus_HV_dB';
+
+  if (productName === 'DSM Elevation') return 'DSM_m';
+  if (productName === 'Slope') return 'Slope_deg';
+  if (productName === 'Hillshade') return 'Hillshade';
+
+  return null;
+}
+
+function getLayerViewForStretch(scene, productName) {
+  if (!scene) return null;
+
+  if (isRadarProduct(productName)) {
+    return getRadarView(scene, productName);
+  }
+
+  if (isTerrainProduct(productName)) {
+    return getTerrainView(scene, productName);
+  }
+
+  return null;
+}
+
+
+// =====================================================
+// MODULE 56 — REGION BUILDERS
+// =====================================================
+
+function getWindowGeometry() {
+  return ee.Geometry.Rectangle(Map.getBounds());
+}
+
+function getStretchRegion(mode) {
+  if (mode === 'AOI') {
+    return getActiveAoi();
+  }
+
+  if (mode === 'WINDOW') {
+    return getWindowGeometry();
+  }
+
+  return null;
+}
+
+
+// =====================================================
+// MODULE 57 — STRETCH VIS CALCULATOR
+// Uses percentile stretch instead of raw min/max.
+// This avoids one extreme pixel ruining the stretch.
+// =====================================================
+
+function calculateStretchVis(image, productName, region, callback) {
+  var bandName = getPrimaryBandNameForStretch(productName);
+
+  if (!bandName) {
+    statusLabel.setValue('Stretch not available for: ' + productName);
+    return;
+  }
+
+  var lowPct = parseNumberOrDefault(
+    stretchLowBox.getValue(),
+    stretchPercentileLow
+  );
+
+  var highPct = parseNumberOrDefault(
+    stretchHighBox.getValue(),
+    stretchPercentileHigh
+  );
+
+  if (lowPct < 0) lowPct = 0;
+  if (highPct > 100) highPct = 100;
+  if (lowPct >= highPct) {
+    statusLabel.setValue('Stretch low percentile must be less than high percentile.');
+    return;
+  }
+
+  var stats = image.select(bandName).reduceRegion({
+    reducer: ee.Reducer.percentile([lowPct, highPct]),
+    geometry: region,
+    scale: EXPORT_SCALE,
+    bestEffort: true,
+    maxPixels: 1e8,
+    tileScale: 4
+  });
+
+  stats.evaluate(function(result) {
+    if (!result) {
+      statusLabel.setValue('Stretch failed: no valid pixels found.');
+      return;
+    }
+
+    var minKey = bandName + '_p' + lowPct;
+    var maxKey = bandName + '_p' + highPct;
+
+    var stretchMin = result[minKey];
+    var stretchMax = result[maxKey];
+
+    if (stretchMin === null || stretchMax === null || stretchMin === stretchMax) {
+      statusLabel.setValue('Stretch failed: pixel range is empty or too narrow.');
+      return;
+    }
+
+    var baseVis = VIS[productName];
+
+    var stretchedVis = {
+      min: stretchMin,
+      max: stretchMax
+    };
+
+    if (baseVis.palette) {
+      stretchedVis.palette = baseVis.palette;
+    }
+
+    callback(stretchedVis, stretchMin, stretchMax);
+  });
+}
+
+
+// =====================================================
+// MODULE 58 — APPLY STRETCH TO P1 / P2
+// =====================================================
+
+function applyStretchToMainLayers(mode) {
+  var region = getStretchRegion(mode);
+
+  if (!region) {
+    statusLabel.setValue('Draw an AOI before using AOI stretch.');
+    return;
+  }
+
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  var didApply = false;
+
+  if (p1Scene && isStretchableProduct(p1Product)) {
+    var p1View = getLayerViewForStretch(p1Scene, p1Product);
+
+    calculateStretchVis(p1View.image, p1Product, region, function(stretchedVis, minVal, maxVal) {
+      layerP1Main.setVisParams(stretchedVis);
+      layerP1Main.setName('P1 ' + p1Product + ' | STRETCHED ' + mode);
+      p1Info.setValue(
+        'P1 stretched by ' + mode +
+        '\nMin: ' + minVal.toFixed(3) +
+        ' | Max: ' + maxVal.toFixed(3)
+      );
+    });
+
+    didApply = true;
+  }
+
+  if (p2Scene && isStretchableProduct(p2Product)) {
+    var p2View = getLayerViewForStretch(p2Scene, p2Product);
+
+    calculateStretchVis(p2View.image, p2Product, region, function(stretchedVis, minVal, maxVal) {
+      layerP2Main.setVisParams(stretchedVis);
+      layerP2Main.setName('P2 ' + p2Product + ' | STRETCHED ' + mode);
+      p2Info.setValue(
+        'P2 stretched by ' + mode +
+        '\nMin: ' + minVal.toFixed(3) +
+        ' | Max: ' + maxVal.toFixed(3)
+      );
+    });
+
+    didApply = true;
+  }
+
+  if (!didApply) {
+    statusLabel.setValue('No stretchable P1/P2 scene is currently built.');
+    return;
+  }
+
+  statusLabel.setValue('Stretch requested: ' + mode + '. Visualization will update after statistics calculate.');
+}
+
+
+// =====================================================
+// MODULE 59 — RESET DEFAULT VISUALIZATION
+// =====================================================
+
+function resetStretchToDefault() {
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  if (p1Scene) {
+    var p1View = getLayerViewForStretch(p1Scene, p1Product);
+    if (p1View) {
+      layerP1Main.setVisParams(p1View.vis);
+      layerP1Main.setName('P1 ' + p1Product + ' | Default VIS');
+    }
+  }
+
+  if (p2Scene) {
+    var p2View = getLayerViewForStretch(p2Scene, p2Product);
+    if (p2View) {
+      layerP2Main.setVisParams(p2View.vis);
+      layerP2Main.setName('P2 ' + p2Product + ' | Default VIS');
+    }
+  }
+
+  statusLabel.setValue('Default visualization restored for P1/P2.');
+}
+
+
+// =====================================================
+// MODULE 60 — STRETCH UI
+// =====================================================
+
+advancedPanel.add(ui.Label({
+  value: 'Dynamic Stretch Tools',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0px 4px 0px'
+  }
+}));
+
+advancedPanel.add(ui.Label({
+  value:
+    'Stretch adjusts the display contrast only.\n' +
+    'It does not change the actual pixel values.\n' +
+    'AOI Stretch = calculate contrast from drawn AOI.\n' +
+    'Window Stretch = calculate contrast from current map view.\n' +
+    'Default = restore original VIS settings.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+advancedPanel.add(ui.Label('Stretch lower percentile'));
+
+var stretchLowBox = ui.Textbox({
+  value: String(stretchPercentileLow),
+  placeholder: 'Example: 2',
+  style: {stretch: 'horizontal'}
+});
+
+advancedPanel.add(stretchLowBox);
+
+advancedPanel.add(ui.Label('Stretch upper percentile'));
+
+var stretchHighBox = ui.Textbox({
+  value: String(stretchPercentileHigh),
+  placeholder: 'Example: 98',
+  style: {stretch: 'horizontal'}
+});
+
+advancedPanel.add(stretchHighBox);
+
+var stretchWindowBtn = ui.Button({
+  label: 'Stretch: Window',
+  onClick: function() {
+    applyStretchToMainLayers('WINDOW');
+  },
+  style: {stretch: 'horizontal'}
+});
+
+var stretchAoiBtn = ui.Button({
+  label: 'Stretch: AOI',
+  onClick: function() {
+    applyStretchToMainLayers('AOI');
+  },
+  style: {stretch: 'horizontal'}
+});
+
+var stretchDefaultBtn = ui.Button({
+  label: 'Stretch: Default Reset',
+  onClick: resetStretchToDefault,
+  style: {stretch: 'horizontal'}
+});
+
+advancedPanel.add(stretchWindowBtn);
+advancedPanel.add(stretchAoiBtn);
+advancedPanel.add(stretchDefaultBtn);
+
+
+// =====================================================
+// MODULE 61 — PART 7 DIAGNOSTICS
+// =====================================================
+
+print('Part 7 loaded: dynamic stretch / contrast tools enabled.');
+print('Stretch products enabled: HH, HV, HH/HV, DSM, Slope, Hillshade.');
+
+
+// =====================================================
+// PART 5A — RIBBON / TABBED UI SHELL
+// Safe append module
+//
+// Purpose:
+// - Adds a compact ribbon-style toolbar over the map.
+// - Creates categorized tabs without disturbing the existing left panel.
+// - Keeps current working build stable.
+// - Prepares placeholders for future Vector / KML / KMZ tools.
+// - Uses icons through Unicode labels; no external icon files required.
+//
+// Safe assumptions:
+// - Existing script already has panel, advancedPanel, statusLabel.
+// - Existing radar/terrain build functions remain unchanged.
+// =====================================================
+
+
+// -----------------------------------------------------
+// MODULE 5A-01 — SAFE STATUS HELPER
+// -----------------------------------------------------
+
+function ribbonSafeStatus(message) {
+  try {
+    if (typeof statusLabel !== 'undefined') {
+      statusLabel.setValue(message);
+    } else {
+      print(message);
+    }
+  } catch (err) {
+    print(message);
+  }
+}
+
+
+// -----------------------------------------------------
+// MODULE 5A-02 — RIBBON STATE
+// -----------------------------------------------------
+
+var ribbonActiveTab = 'MAIN';
+
+var ribbonTabNames = [
+  'MAIN',
+  'SCENES',
+  'TERRAIN',
+  'STRETCH',
+  'VECTORS',
+  'EXPORT',
+  'HELP'
+];
+
+
+// -----------------------------------------------------
+// MODULE 5A-03 — RIBBON PANELS
+// -----------------------------------------------------
+
+var ribbonDock = ui.Panel({
+  layout: ui.Panel.Layout.flow('vertical'),
+  style: {
+    position: 'top-center',
+    padding: '4px',
+    backgroundColor: 'rgba(255,255,255,0.92)',
+    width: '720px'
+  }
+});
+
+var ribbonButtonRow = ui.Panel({
+  layout: ui.Panel.Layout.flow('horizontal'),
+  style: {
+    stretch: 'horizontal',
+    margin: '0'
+  }
+});
+
+var ribbonContentPanel = ui.Panel({
+  layout: ui.Panel.Layout.flow('horizontal'),
+  style: {
+    stretch: 'horizontal',
+    padding: '4px 0 0 0',
+    shown: true
+  }
+});
+
+var ribbonMessage = ui.Label({
+  value: 'Ribbon ready. Choose a tool group.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    whiteSpace: 'pre-wrap',
+    margin: '2px 4px'
+  }
+});
+
+ribbonDock.add(ribbonButtonRow);
+ribbonDock.add(ribbonContentPanel);
+
+
+// -----------------------------------------------------
+// MODULE 5A-04 — RIBBON BUTTON STYLE HELPERS
+// -----------------------------------------------------
+
+var ribbonButtons = {};
+
+function setRibbonButtonStyle(button, active) {
+  button.style().set({
+    stretch: 'horizontal',
+    fontWeight: 'bold',
+    fontSize: '11px',
+    margin: '0 2px 0 0',
+    padding: '4px',
+    backgroundColor: active ? '#d2e3fc' : '#f1f3f4',
+    color: active ? '#174ea6' : '#202124'
+  });
+}
+
+function refreshRibbonButtonStyles() {
+  ribbonTabNames.forEach(function(tabName) {
+    if (ribbonButtons[tabName]) {
+      setRibbonButtonStyle(
+        ribbonButtons[tabName],
+        tabName === ribbonActiveTab
+      );
+    }
+  });
+}
+
+
+// -----------------------------------------------------
+// MODULE 5A-05 — CONTENT HELPERS
+// -----------------------------------------------------
+
+function clearRibbonContent() {
+  ribbonContentPanel.clear();
+}
+
+function addRibbonAction(label, callback) {
+  var btn = ui.Button({
+    label: label,
+    onClick: callback,
+    style: {
+      stretch: 'horizontal',
+      fontSize: '11px',
+      margin: '0 4px 0 0'
+    }
+  });
+
+  ribbonContentPanel.add(btn);
+  return btn;
+}
+
+function addRibbonNote(text) {
+  ribbonContentPanel.add(ui.Label({
+    value: text,
+    style: {
+      fontSize: '11px',
+      color: '#333',
+      whiteSpace: 'pre-wrap',
+      margin: '3px 4px'
+    }
+  }));
+}
+
+
+// -----------------------------------------------------
+// MODULE 5A-06 — TAB CONTENT RENDERER
+// -----------------------------------------------------
+
+function showRibbonTab(tabName) {
+  ribbonActiveTab = tabName;
+  refreshRibbonButtonStyles();
+  clearRibbonContent();
+
+  if (tabName === 'MAIN') {
+    addRibbonAction('🏠 Show Main Panel', function() {
+      try {
+        panel.style().set('shown', true);
+      } catch (err) {}
+      ribbonSafeStatus('Main panel shown.');
+    });
+
+    addRibbonAction('⬆ Hide Main Panel', function() {
+      try {
+        panel.style().set('shown', false);
+      } catch (err) {}
+      ribbonSafeStatus('Main panel hidden. Ribbon remains available.');
+    });
+
+    addRibbonNote('Main controls: AOI, P1/P2 products, build workflow.');
+  }
+
+  if (tabName === 'SCENES') {
+    addRibbonAction('🛰 Build / Refresh Scenes', function() {
+      try {
+        buildSelectedScenes();
+      } catch (err) {
+        ribbonSafeStatus('Scene build failed: ' + err);
+      }
+    });
+
+    addRibbonAction('🧹 Clear AOI / Layers', function() {
+      try {
+        clearBtn.onClick();
+      } catch (err) {
+        ribbonSafeStatus('Use the left-panel clear button if this shortcut does not respond.');
+      }
+    });
+
+    addRibbonNote('Scene tools operate on your current drawn AOI.');
+  }
+
+  if (tabName === 'TERRAIN') {
+    addRibbonAction('⛰ Show Advanced Terrain Tools', function() {
+      try {
+        advancedPanel.style().set('shown', true);
+      } catch (err) {}
+      ribbonSafeStatus('Advanced terrain tools shown.');
+    });
+
+    addRibbonAction('⬇ Hide Advanced Tools', function() {
+      try {
+        advancedPanel.style().set('shown', false);
+      } catch (err) {}
+      ribbonSafeStatus('Advanced terrain tools hidden.');
+    });
+
+    addRibbonNote('Terrain tools: DSM, slope, hillshade, lowland/elevation masks.');
+  }
+
+  if (tabName === 'STRETCH') {
+    addRibbonAction('🌈 Show Stretch Tools', function() {
+      try {
+        advancedPanel.style().set('shown', true);
+      } catch (err) {}
+      ribbonSafeStatus('Stretch tools are in the advanced panel.');
+    });
+
+    addRibbonNote('Stretch tools adjust display only. They do not change raster values or exported data.');
+  }
+
+  if (tabName === 'VECTORS') {
+    addRibbonAction('📍 Vector Tools Coming Next', function() {
+      ribbonSafeStatus(
+        'Part 5B will add POI / polygon / path drawing and KML/KMZ vector export.'
+      );
+    });
+
+    addRibbonNote(
+      'Planned: Points of Interest, polygons, paths, icon category fields, KML/KMZ export.'
+    );
+  }
+
+  if (tabName === 'EXPORT') {
+    addRibbonAction('📦 Export Tools', function() {
+      try {
+        advancedPanel.style().set('shown', true);
+      } catch (err) {}
+      ribbonSafeStatus('Export tools are available in the existing export section.');
+    });
+
+    addRibbonNote(
+      'Raster exports remain separate. Vector KML/KMZ export attaches in Part 5B.'
+    );
+  }
+
+  if (tabName === 'HELP') {
+    addRibbonNote(
+      'Workflow:\n' +
+      '1. Draw AOI.\n' +
+      '2. Build scenes.\n' +
+      '3. Compare or stretch.\n' +
+      '4. Export raster or vector outputs.\n\n' +
+      'Next module: Vector / KML / KMZ export tools.'
+    );
+  }
+
+  ribbonContentPanel.add(ribbonMessage);
+}
+
+
+// -----------------------------------------------------
+// MODULE 5A-07 — BUILD RIBBON BUTTONS
+// -----------------------------------------------------
+
+function addRibbonTabButton(tabName, label) {
+  var btn = ui.Button({
+    label: label,
+    onClick: function() {
+      showRibbonTab(tabName);
+    }
+  });
+
+  ribbonButtons[tabName] = btn;
+  setRibbonButtonStyle(btn, false);
+  ribbonButtonRow.add(btn);
+}
+
+addRibbonTabButton('MAIN', '🏠 Main');
+addRibbonTabButton('SCENES', '🛰 Scenes');
+addRibbonTabButton('TERRAIN', '⛰ Terrain');
+addRibbonTabButton('STRETCH', '🌈 Stretch');
+addRibbonTabButton('VECTORS', '📍 Vectors');
+addRibbonTabButton('EXPORT', '📦 Export');
+addRibbonTabButton('HELP', '❔ Help');
+
+Map.add(ribbonDock);
+
+showRibbonTab('MAIN');
+
+print('Part 5A loaded: ribbon / tabbed UI shell attached.');
+
+
+// ============================================================================
+// PART 5B — UNIFIED VECTOR / KML / KMZ MANAGER v1
+// Complete replacement module.
+//
+// INSTALLATION:
+//   1. Delete the old Part 5B block and every Part 5B-UI patch block
+//      through v6.
+//   2. Paste this complete module at the bottom of the script, after Part 5A.
+//   3. Save and Run.
+//
+// DESIGN PRINCIPLES:
+//   - No floating P5B map panel.
+//   - No floating P5B map panel is created.
+//   - All controls dock inside the existing advancedPanel.
+//   - Ribbon buttons open/hide the docked tools.
+//   - Vector drawing does not touch AOI drawingTools.
+//   - Saved registry is compact and click-to-expand.
+//   - Live preview shows vertices, paths, and polygon fill while drawing.
+//   - Exports: KML, KMZ, GeoJSON, CSV.
+//   - No map recentering.
+//   - No map layer reset is used.
+//   - No root UI clearing is used.
+// ============================================================================
+
+
+// ============================================================================
+// MODULE 5B-00 — NAMESPACE / STATE
+// ============================================================================
+
+var P5B = {
+  version: 'Part_5B_Unified_Vector_Manager_v1_2026_06_11',
+  mode: 'NONE',
+  vertices: [],
+  records: [],
+  openIndex: null,
+  clickHandlerAttached: false,
+  dockedShown: false,
+  dockedMode: 'VECTOR',
+  seq: 0,
+  exportFolderDefault: 'GEE_Vector_Exports',
+  exportPrefixDefault: 'GEE_Vector_Project'
+};
+
+
+// ============================================================================
+// MODULE 5B-01 — SAFE HELPERS
+// ============================================================================
+
+function P5B_safePrint(message, value) {
+  try {
+    if (value !== undefined) {
+      print(message, value);
+    } else {
+      print(message);
+    }
+  } catch (err) {}
+}
+
+function P5B_setStatus(message) {
+  try {
+    P5B_statusLabel.setValue(message);
+  } catch (err) {}
+
+  try {
+    if (typeof statusLabel !== 'undefined') {
+      statusLabel.setValue(message);
+    }
+  } catch (err2) {}
+
+  P5B_safePrint(message);
+}
+
+function P5B_cleanText(value, fallback) {
+  if (value === null || value === undefined) {
+    return fallback;
+  }
+
+  var text = String(value).trim();
+
+  if (text.length === 0) {
+    return fallback;
+  }
+
+  return text;
+}
+
+function P5B_nextId(typeName) {
+  P5B.seq += 1;
+
+  var d = new Date();
+
+  return typeName + '_' +
+    d.getFullYear() +
+    ('0' + (d.getMonth() + 1)).slice(-2) +
+    ('0' + d.getDate()).slice(-2) + '_' +
+    ('0' + d.getHours()).slice(-2) +
+    ('0' + d.getMinutes()).slice(-2) +
+    ('0' + d.getSeconds()).slice(-2) + '_' +
+    P5B.seq;
+}
+
+function P5B_getExportFolder() {
+  return P5B_cleanText(P5B_exportFolderBox.getValue(), P5B.exportFolderDefault);
+}
+
+function P5B_getExportPrefix() {
+  return P5B_cleanText(P5B_exportPrefixBox.getValue(), P5B.exportPrefixDefault);
+}
+
+function P5B_formatCoord(value) {
+  return Number(value).toFixed(6);
+}
+
+function P5B_safeShowAdvancedPanel() {
+  try {
+    advancedPanel.style().set('shown', true);
+  } catch (err) {}
+
+  try {
+    if (typeof advancedToolsShown !== 'undefined') {
+      advancedToolsShown = true;
+    }
+  } catch (err2) {}
+
+  try {
+    if (typeof advancedToggleBtn !== 'undefined') {
+      advancedToggleBtn.setLabel('Hide Advanced Tools');
+    }
+  } catch (err3) {}
+}
+
+
+// ============================================================================
+// MODULE 5B-02 — VECTOR OPTIONS
+// ============================================================================
+
+var P5B_CATEGORY_OPTIONS = [
+  'General POI',
+  'Important',
+  'Anomaly',
+  'Archaeology Site',
+  'Structure',
+  'Burial / Mound',
+  'Wall / Alignment',
+  'Geology Ridge',
+  'Outcrop',
+  'Volcanic',
+  'Crop Field',
+  'Irrigation',
+  'Water Feature',
+  'Route / Path',
+  'Boundary',
+  'Other'
+];
+
+var P5B_ICON_OPTIONS = [
+  'blue-pin',
+  'red-pin',
+  'yellow-pin',
+  'green-pin',
+  'star',
+  'warning',
+  'archaeology',
+  'structure',
+  'mound',
+  'wall',
+  'mountain',
+  'crop',
+  'water',
+  'route',
+  'polygon'
+];
+
+
+// ============================================================================
+// MODULE 5B-03 — MAP LAYERS
+// ============================================================================
+
+var P5B_emptyImage = ee.Image(0).updateMask(ee.Image(0));
+var P5B_emptyFc = ee.FeatureCollection([]);
+
+var P5B_savedVectorLayer = ui.Map.Layer(
+  P5B_emptyFc,
+  {},
+  'P5B Vector Features not built',
+  false
+);
+
+var P5B_previewVertexLayer = ui.Map.Layer(
+  P5B_emptyImage,
+  {},
+  'P5B Live Vertex Preview',
+  false
+);
+
+var P5B_previewLineLayer = ui.Map.Layer(
+  P5B_emptyImage,
+  {},
+  'P5B Live Path Preview',
+  false
+);
+
+var P5B_previewPolygonFillLayer = ui.Map.Layer(
+  P5B_emptyImage,
+  {},
+  'P5B Live Polygon Fill Preview',
+  false
+);
+
+var P5B_previewPolygonOutlineLayer = ui.Map.Layer(
+  P5B_emptyImage,
+  {},
+  'P5B Live Polygon Outline Preview',
+  false
+);
+
+Map.layers().add(P5B_previewPolygonFillLayer);
+Map.layers().add(P5B_previewPolygonOutlineLayer);
+Map.layers().add(P5B_previewLineLayer);
+Map.layers().add(P5B_previewVertexLayer);
+Map.layers().add(P5B_savedVectorLayer);
+
+
+// ============================================================================
+// MODULE 5B-04 — STYLE HELPERS
+// ============================================================================
+
+function P5B_colorForCategory(category) {
+  if (category === 'Important') return 'ffcc00';
+  if (category === 'Anomaly') return 'ff0000';
+  if (category === 'Archaeology Site') return 'aa00ff';
+  if (category === 'Structure') return 'ff8800';
+  if (category === 'Burial / Mound') return '8b4513';
+  if (category === 'Wall / Alignment') return 'ff5500';
+  if (category === 'Geology Ridge') return '00ffff';
+  if (category === 'Outcrop') return 'ffffff';
+  if (category === 'Volcanic') return 'cc3300';
+  if (category === 'Crop Field') return '00cc44';
+  if (category === 'Irrigation') return '00ccff';
+  if (category === 'Water Feature') return '0066ff';
+  if (category === 'Route / Path') return 'ffff00';
+  if (category === 'Boundary') return 'ff00ff';
+  if (category === 'Other') return 'ffffff';
+
+  return '00aaff';
+}
+
+function P5B_styleForRecord(record) {
+  var color = P5B_colorForCategory(record.category);
+  var width = 3;
+  var pointSize = 8;
+
+  if (record.featureType === 'POI') {
+    width = 4;
+    pointSize = 10;
+  }
+
+  if (record.featureType === 'PATH') {
+    width = 4;
+    pointSize = 5;
+  }
+
+  if (record.featureType === 'POLYGON') {
+    width = 3;
+    pointSize = 5;
+  }
+
+  return {
+    color: color,
+    fillColor: color + '44',
+    width: width,
+    pointSize: pointSize
+  };
+}
+
+function P5B_featureWithStyle(record) {
+  return record.feature.set('style', P5B_styleForRecord(record));
+}
+
+
+// ============================================================================
+// MODULE 5B-05 — FEATURE COLLECTION BUILDERS
+// ============================================================================
+
+function P5B_getFeatureCollection(typeFilter) {
+  var features = [];
+
+  for (var i = 0; i < P5B.records.length; i++) {
+    var record = P5B.records[i];
+
+    if (!typeFilter || record.featureType === typeFilter) {
+      features.push(record.feature);
+    }
+  }
+
+  if (features.length === 0) {
+    return ee.FeatureCollection([]);
+  }
+
+  return ee.FeatureCollection(features);
+}
+
+function P5B_getStyledFeatureCollection() {
+  var features = [];
+
+  for (var i = 0; i < P5B.records.length; i++) {
+    features.push(P5B_featureWithStyle(P5B.records[i]));
+  }
+
+  if (features.length === 0) {
+    return ee.FeatureCollection([]);
+  }
+
+  return ee.FeatureCollection(features);
+}
+
+function P5B_refreshSavedLayer() {
+  var fc = P5B_getStyledFeatureCollection();
+
+  if (P5B.records.length === 0) {
+    P5B_savedVectorLayer.setEeObject(P5B_emptyFc);
+    P5B_savedVectorLayer.setName('P5B Vector Features not built');
+    P5B_savedVectorLayer.setShown(false);
+  } else {
+    P5B_savedVectorLayer.setEeObject(fc.style({
+      styleProperty: 'style',
+      neighborhood: 32
+    }));
+
+    P5B_savedVectorLayer.setName('P5B Vector Features (' + P5B.records.length + ')');
+    P5B_savedVectorLayer.setShown(true);
+  }
+
+  P5B_refreshRegistry();
+}
+
+
+// ============================================================================
+// MODULE 5B-06 — METADATA CONTROLS
+// ============================================================================
+
+var P5B_statusLabel = ui.Label({
+  value: 'P5B Vector Tools loaded. Choose a drawing mode.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    whiteSpace: 'pre-wrap',
+    margin: '4px 0 8px 0'
+  }
+});
+
+var P5B_nameBox = ui.Textbox({
+  placeholder: 'Feature name',
+  value: 'New feature',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5B_descriptionBox = ui.Textbox({
+  placeholder: 'Description / notes',
+  value: '',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5B_categorySelect = ui.Select({
+  items: P5B_CATEGORY_OPTIONS,
+  value: 'General POI',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5B_iconSelect = ui.Select({
+  items: P5B_ICON_OPTIONS,
+  value: 'blue-pin',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5B_editFeatureNumberBox = ui.Textbox({
+  placeholder: 'Registry #',
+  value: '1',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5B_exportFolderBox = ui.Textbox({
+  placeholder: 'Drive folder',
+  value: P5B.exportFolderDefault,
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5B_exportPrefixBox = ui.Textbox({
+  placeholder: 'Export file prefix',
+  value: P5B.exportPrefixDefault,
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+function P5B_buildBaseProperties(featureType) {
+  var id = P5B_nextId(featureType);
+  var name = P5B_cleanText(P5B_nameBox.getValue(), id);
+  var description = P5B_cleanText(P5B_descriptionBox.getValue(), '');
+  var category = P5B_cleanText(P5B_categorySelect.getValue(), 'General POI');
+  var iconStyle = P5B_cleanText(P5B_iconSelect.getValue(), 'blue-pin');
+
+  return {
+    vector_id: id,
+    name: name,
+    description: description,
+    feature_type: featureType,
+    category: category,
+    icon_style: iconStyle,
+    display_color: P5B_colorForCategory(category),
+    created_utc: new Date().toISOString(),
+    source: 'P5B Unified Vector Manager'
+  };
+}
+
+function P5B_makeRecord(featureType, geometryType, coords, geometry, props) {
+  var feature = ee.Feature(geometry, props);
+
+  return {
+    id: props.vector_id,
+    featureType: featureType,
+    geometryType: geometryType,
+    coords: coords,
+    name: props.name,
+    description: props.description,
+    category: props.category,
+    iconStyle: props.icon_style,
+    createdUtc: props.created_utc,
+    editedUtc: '',
+    source: props.source,
+    feature: feature
+  };
+}
+
+function P5B_rebuildFeatureFromRecord(record) {
+  var props = {
+    vector_id: record.id,
+    name: record.name,
+    description: record.description,
+    feature_type: record.featureType,
+    category: record.category,
+    icon_style: record.iconStyle,
+    display_color: P5B_colorForCategory(record.category),
+    created_utc: record.createdUtc,
+    edited_utc: record.editedUtc,
+    source: record.source
+  };
+
+  var geom;
+
+  if (record.geometryType === 'Point') {
+    geom = ee.Geometry.Point(record.coords);
+  } else if (record.geometryType === 'LineString') {
+    geom = ee.Geometry.LineString(record.coords);
+  } else if (record.geometryType === 'Polygon') {
+    geom = ee.Geometry.Polygon([record.coords]);
+  } else {
+    geom = record.feature.geometry();
+  }
+
+  record.feature = ee.Feature(geom, props);
+}
+
+
+// ============================================================================
+// MODULE 5B-07 — LIVE PREVIEW ENGINE
+// ============================================================================
+
+var P5B_PREVIEW_VERTEX_COLOR = '00ffff';
+var P5B_PREVIEW_VERTEX_HALO_COLOR = '000000';
+var P5B_PREVIEW_LINE_COLOR = 'ffff00';
+var P5B_PREVIEW_POLYGON_OUTLINE_COLOR = 'ff00ff';
+var P5B_PREVIEW_POLYGON_FILL_COLOR = 'ff00ff';
+
+function P5B_previewPointFeatureCollection() {
+  var pointFeatures = [];
+
+  for (var i = 0; i < P5B.vertices.length; i++) {
+    pointFeatures.push(
+      ee.Feature(
+        ee.Geometry.Point(P5B.vertices[i]),
+        {
+          vertex_number: i + 1,
+          preview_type: P5B.mode
+        }
+      )
+    );
+  }
+
+  return ee.FeatureCollection(pointFeatures);
+}
+
+function P5B_previewVertexImage() {
+  if (!P5B.vertices || P5B.vertices.length === 0) {
+    return P5B_emptyImage;
+  }
+
+  var fc = P5B_previewPointFeatureCollection();
+
+  var halo = ee.Image().byte().paint({
+    featureCollection: fc,
+    color: 1,
+    width: 9
+  });
+
+  var center = ee.Image().byte().paint({
+    featureCollection: fc,
+    color: 1,
+    width: 5
+  });
+
+  return halo.visualize({
+    palette: [P5B_PREVIEW_VERTEX_HALO_COLOR],
+    opacity: 1
+  }).blend(
+    center.visualize({
+      palette: [P5B_PREVIEW_VERTEX_COLOR],
+      opacity: 1
+    })
+  );
+}
+
+function P5B_previewLineImage() {
+  if (!P5B.vertices || P5B.vertices.length < 2) {
+    return P5B_emptyImage;
+  }
+
+  var geom = ee.Geometry.LineString(P5B.vertices);
+
+  var lineImage = ee.Image().byte().paint({
+    featureCollection: ee.FeatureCollection([ee.Feature(geom)]),
+    color: 1,
+    width: 4
+  });
+
+  return lineImage.visualize({
+    palette: [P5B_PREVIEW_LINE_COLOR],
+    opacity: 1
+  });
+}
+
+function P5B_previewPolygonFillImage() {
+  if (!P5B.vertices || P5B.vertices.length < 3) {
+    return P5B_emptyImage;
+  }
+
+  var geom = ee.Geometry.Polygon([P5B.vertices]);
+
+  var fillImage = ee.Image().byte().paint({
+    featureCollection: ee.FeatureCollection([ee.Feature(geom)]),
+    color: 1
+  });
+
+  return fillImage.visualize({
+    palette: [P5B_PREVIEW_POLYGON_FILL_COLOR],
+    opacity: 0.22
+  });
+}
+
+function P5B_previewPolygonOutlineImage() {
+  if (!P5B.vertices || P5B.vertices.length < 3) {
+    return P5B_emptyImage;
+  }
+
+  var geom = ee.Geometry.Polygon([P5B.vertices]);
+
+  var outlineImage = ee.Image().byte().paint({
+    featureCollection: ee.FeatureCollection([ee.Feature(geom)]),
+    color: 1,
+    width: 4
+  });
+
+  return outlineImage.visualize({
+    palette: [P5B_PREVIEW_POLYGON_OUTLINE_COLOR],
+    opacity: 1
+  });
+}
+
+function P5B_clearLivePreview() {
+  P5B_previewVertexLayer.setEeObject(P5B_emptyImage);
+  P5B_previewVertexLayer.setName('P5B Live Vertex Preview');
+  P5B_previewVertexLayer.setShown(false);
+
+  P5B_previewLineLayer.setEeObject(P5B_emptyImage);
+  P5B_previewLineLayer.setName('P5B Live Path Preview');
+  P5B_previewLineLayer.setShown(false);
+
+  P5B_previewPolygonFillLayer.setEeObject(P5B_emptyImage);
+  P5B_previewPolygonFillLayer.setName('P5B Live Polygon Fill Preview');
+  P5B_previewPolygonFillLayer.setShown(false);
+
+  P5B_previewPolygonOutlineLayer.setEeObject(P5B_emptyImage);
+  P5B_previewPolygonOutlineLayer.setName('P5B Live Polygon Outline Preview');
+  P5B_previewPolygonOutlineLayer.setShown(false);
+}
+
+function P5B_refreshLivePreview() {
+  if (!P5B.vertices || P5B.vertices.length === 0) {
+    P5B_clearLivePreview();
+    return;
+  }
+
+  P5B_previewVertexLayer.setEeObject(P5B_previewVertexImage());
+  P5B_previewVertexLayer.setName(
+    'P5B Live Vertices | ' + P5B.mode + ' | ' + P5B.vertices.length
+  );
+  P5B_previewVertexLayer.setShown(true);
+
+  if (P5B.mode === 'PATH') {
+    P5B_previewLineLayer.setEeObject(P5B_previewLineImage());
+    P5B_previewLineLayer.setName('P5B Live Path Preview');
+    P5B_previewLineLayer.setShown(P5B.vertices.length >= 2);
+
+    P5B_previewPolygonFillLayer.setEeObject(P5B_emptyImage);
+    P5B_previewPolygonFillLayer.setShown(false);
+
+    P5B_previewPolygonOutlineLayer.setEeObject(P5B_emptyImage);
+    P5B_previewPolygonOutlineLayer.setShown(false);
+  }
+
+  if (P5B.mode === 'POLYGON') {
+    P5B_previewLineLayer.setEeObject(P5B_previewLineImage());
+    P5B_previewLineLayer.setName('P5B Live Polygon Edge Preview');
+    P5B_previewLineLayer.setShown(P5B.vertices.length >= 2);
+
+    P5B_previewPolygonFillLayer.setEeObject(P5B_previewPolygonFillImage());
+    P5B_previewPolygonFillLayer.setName('P5B Live Polygon Fill Preview');
+    P5B_previewPolygonFillLayer.setShown(P5B.vertices.length >= 3);
+
+    P5B_previewPolygonOutlineLayer.setEeObject(P5B_previewPolygonOutlineImage());
+    P5B_previewPolygonOutlineLayer.setName('P5B Live Polygon Outline Preview');
+    P5B_previewPolygonOutlineLayer.setShown(P5B.vertices.length >= 3);
+  }
+}
+
+
+// ============================================================================
+// MODULE 5B-08 — DRAW ENGINE
+// ============================================================================
+
+function P5B_setMode(modeName) {
+  P5B.mode = modeName;
+  P5B.vertices = [];
+  P5B_clearLivePreview();
+
+  if (modeName === 'POI') {
+    P5B_setStatus(
+      'P5B mode: POI. Click once on the map. The saved point will display immediately.'
+    );
+    return;
+  }
+
+  if (modeName === 'PATH') {
+    P5B_setStatus(
+      'P5B mode: PATH. Click two or more vertices. Use Undo Vertex if needed, then Finish Path.'
+    );
+    return;
+  }
+
+  if (modeName === 'POLYGON') {
+    P5B_setStatus(
+      'P5B mode: POLYGON. Click three or more vertices. Use Undo Vertex if needed, then Finish Polygon.'
+    );
+    return;
+  }
+
+  P5B_setStatus('P5B drawing mode off.');
+}
+
+function P5B_attachMapClickHandler() {
+  if (P5B.clickHandlerAttached) {
+    return;
+  }
+
+  P5B.clickHandlerAttached = true;
+
+  Map.onClick(function(coords) {
+    if (P5B.mode === 'NONE') {
+      return;
+    }
+
+    var lon = coords.lon;
+    var lat = coords.lat;
+
+    if (P5B.mode === 'POI') {
+      var props = P5B_buildBaseProperties('POI');
+      props.longitude = lon;
+      props.latitude = lat;
+
+      var pointCoords = [lon, lat];
+      var geom = ee.Geometry.Point(pointCoords);
+
+      var record = P5B_makeRecord(
+        'POI',
+        'Point',
+        pointCoords,
+        geom,
+        props
+      );
+
+      P5B.records.push(record);
+
+      P5B.mode = 'NONE';
+      P5B.vertices = [];
+
+      P5B_clearLivePreview();
+      P5B_refreshSavedLayer();
+
+      P5B_setStatus(
+        'P5B POI saved and displayed.\n' +
+        'Name: ' + record.name + '\n' +
+        'Lon: ' + P5B_formatCoord(lon) + '\n' +
+        'Lat: ' + P5B_formatCoord(lat)
+      );
+
+      return;
+    }
+
+    if (P5B.mode === 'PATH' || P5B.mode === 'POLYGON') {
+      P5B.vertices.push([lon, lat]);
+      P5B_refreshLivePreview();
+
+      P5B_setStatus(
+        'P5B ' + P5B.mode + ' vertex added and displayed.\n' +
+        'Vertex count: ' + P5B.vertices.length + '\n' +
+        'Lon: ' + P5B_formatCoord(lon) + '\n' +
+        'Lat: ' + P5B_formatCoord(lat)
+      );
+    }
+  });
+}
+
+function P5B_finishPath() {
+  if (P5B.mode !== 'PATH') {
+    P5B_setStatus('Choose Start Path before finishing a path.');
+    return;
+  }
+
+  if (P5B.vertices.length < 2) {
+    P5B_setStatus('Path requires at least 2 vertices.');
+    return;
+  }
+
+  var props = P5B_buildBaseProperties('PATH');
+  props.vertex_count = P5B.vertices.length;
+
+  var coords = P5B.vertices.slice();
+  var geom = ee.Geometry.LineString(coords);
+
+  var record = P5B_makeRecord(
+    'PATH',
+    'LineString',
+    coords,
+    geom,
+    props
+  );
+
+  P5B.records.push(record);
+
+  P5B.mode = 'NONE';
+  P5B.vertices = [];
+
+  P5B_clearLivePreview();
+  P5B_refreshSavedLayer();
+
+  P5B_setStatus('P5B path saved and displayed: ' + record.name);
+}
+
+function P5B_finishPolygon() {
+  if (P5B.mode !== 'POLYGON') {
+    P5B_setStatus('Choose Start Polygon before finishing a polygon.');
+    return;
+  }
+
+  if (P5B.vertices.length < 3) {
+    P5B_setStatus('Polygon requires at least 3 vertices.');
+    return;
+  }
+
+  var props = P5B_buildBaseProperties('POLYGON');
+  props.vertex_count = P5B.vertices.length;
+
+  var coords = P5B.vertices.slice();
+  var geom = ee.Geometry.Polygon([coords]);
+
+  var record = P5B_makeRecord(
+    'POLYGON',
+    'Polygon',
+    coords,
+    geom,
+    props
+  );
+
+  P5B.records.push(record);
+
+  P5B.mode = 'NONE';
+  P5B.vertices = [];
+
+  P5B_clearLivePreview();
+  P5B_refreshSavedLayer();
+
+  P5B_setStatus('P5B polygon saved and displayed: ' + record.name);
+}
+
+
+// ============================================================================
+// MODULE 5B-09 — UNDO / DELETE / EDIT ENGINE
+// ============================================================================
+
+function P5B_undoLastVertex() {
+  if (P5B.mode !== 'PATH' && P5B.mode !== 'POLYGON') {
+    P5B_setStatus('Undo Vertex only works while drawing a path or polygon.');
+    return;
+  }
+
+  if (!P5B.vertices || P5B.vertices.length === 0) {
+    P5B_setStatus('No current vertices to undo.');
+    return;
+  }
+
+  var removed = P5B.vertices.pop();
+
+  if (P5B.vertices.length === 0) {
+    P5B_clearLivePreview();
+  } else {
+    P5B_refreshLivePreview();
+  }
+
+  P5B_setStatus(
+    'Last vertex removed.\n' +
+    'Removed Lon: ' + P5B_formatCoord(removed[0]) + '\n' +
+    'Removed Lat: ' + P5B_formatCoord(removed[1]) + '\n' +
+    'Remaining vertices: ' + P5B.vertices.length
+  );
+}
+
+function P5B_clearCurrentVerticesOnly() {
+  if (P5B.mode !== 'PATH' && P5B.mode !== 'POLYGON') {
+    P5B_setStatus('Clear Current Vertices applies only while drawing a path or polygon.');
+    return;
+  }
+
+  P5B.vertices = [];
+  P5B_clearLivePreview();
+
+  P5B_setStatus('Current drawing vertices cleared. Drawing mode remains: ' + P5B.mode);
+}
+
+function P5B_cancelDrawing() {
+  P5B.mode = 'NONE';
+  P5B.vertices = [];
+  P5B_clearLivePreview();
+  P5B_setStatus('P5B drawing cancelled and preview cleared.');
+}
+
+function P5B_clearVectors() {
+  P5B.mode = 'NONE';
+  P5B.vertices = [];
+  P5B.records = [];
+  P5B.openIndex = null;
+
+  P5B_clearLivePreview();
+  P5B_refreshSavedLayer();
+
+  P5B_setStatus('P5B vector registry and live previews cleared.');
+}
+
+function P5B_deleteLastFeature() {
+  if (P5B.records.length === 0) {
+    P5B_setStatus('No saved features to delete.');
+    return;
+  }
+
+  var removed = P5B.records.pop();
+  P5B.openIndex = null;
+
+  P5B_refreshSavedLayer();
+
+  P5B_setStatus(
+    'Deleted last saved feature.\n' +
+    'Deleted: ' + removed.featureType + ' | ' + removed.name +
+    '\nRemaining saved features: ' + P5B.records.length
+  );
+}
+
+function P5B_parseRegistryNumber() {
+  var n = parseInt(P5B_editFeatureNumberBox.getValue(), 10);
+
+  if (isNaN(n)) {
+    return null;
+  }
+
+  if (n < 1 || n > P5B.records.length) {
+    return null;
+  }
+
+  return n;
+}
+
+function P5B_deleteFeatureByNumber() {
+  if (P5B.records.length === 0) {
+    P5B_setStatus('No saved features to delete.');
+    return;
+  }
+
+  var n = P5B_parseRegistryNumber();
+
+  if (!n) {
+    P5B_setStatus('Enter a valid registry number between 1 and ' + P5B.records.length + '.');
+    return;
+  }
+
+  var removed = P5B.records.splice(n - 1, 1)[0];
+  P5B.openIndex = null;
+
+  P5B_refreshSavedLayer();
+
+  P5B_setStatus(
+    'Deleted registry feature #' + n + '.\n' +
+    'Deleted: ' + removed.featureType + ' | ' + removed.name
+  );
+}
+
+function P5B_loadFeatureMetadataByNumber() {
+  if (P5B.records.length === 0) {
+    P5B_setStatus('No saved feature to load.');
+    return;
+  }
+
+  var n = P5B_parseRegistryNumber();
+
+  if (!n) {
+    P5B_setStatus('Enter a valid registry number between 1 and ' + P5B.records.length + '.');
+    return;
+  }
+
+  var record = P5B.records[n - 1];
+
+  P5B_nameBox.setValue(record.name);
+  P5B_descriptionBox.setValue(record.description);
+  P5B_categorySelect.setValue(record.category, false);
+  P5B_iconSelect.setValue(record.iconStyle, false);
+
+  P5B_setStatus('Loaded metadata from feature #' + n + ' into edit fields.');
+}
+
+function P5B_loadLastFeatureMetadata() {
+  if (P5B.records.length === 0) {
+    P5B_setStatus('No saved feature to load.');
+    return;
+  }
+
+  P5B_editFeatureNumberBox.setValue(String(P5B.records.length));
+  P5B_loadFeatureMetadataByNumber();
+}
+
+function P5B_updateFeatureMetadataByNumber() {
+  if (P5B.records.length === 0) {
+    P5B_setStatus('No saved feature to update.');
+    return;
+  }
+
+  var n = P5B_parseRegistryNumber();
+
+  if (!n) {
+    P5B_setStatus('Enter a valid registry number between 1 and ' + P5B.records.length + '.');
+    return;
+  }
+
+  var record = P5B.records[n - 1];
+
+  record.name = P5B_cleanText(P5B_nameBox.getValue(), record.name);
+  record.description = P5B_cleanText(P5B_descriptionBox.getValue(), record.description);
+  record.category = P5B_cleanText(P5B_categorySelect.getValue(), record.category);
+  record.iconStyle = P5B_cleanText(P5B_iconSelect.getValue(), record.iconStyle);
+  record.editedUtc = new Date().toISOString();
+
+  P5B_rebuildFeatureFromRecord(record);
+  P5B_refreshSavedLayer();
+
+  P5B_setStatus('Updated metadata for feature #' + n + ': ' + record.name);
+}
+
+function P5B_updateLastFeatureMetadata() {
+  if (P5B.records.length === 0) {
+    P5B_setStatus('No saved feature to update.');
+    return;
+  }
+
+  P5B_editFeatureNumberBox.setValue(String(P5B.records.length));
+  P5B_updateFeatureMetadataByNumber();
+}
+
+
+// ============================================================================
+// MODULE 5B-10 — CAPTURE EXISTING AOI / MAP WINDOW
+// ============================================================================
+
+function P5B_getExistingAoiIfAvailable() {
+  try {
+    if (typeof getActiveAoi === 'function') {
+      var aoi1 = getActiveAoi();
+      if (aoi1) {
+        return aoi1;
+      }
+    }
+  } catch (err) {}
+
+  try {
+    if (typeof activeRoi !== 'undefined' && activeRoi) {
+      return activeRoi;
+    }
+  } catch (err2) {}
+
+  return null;
+}
+
+function P5B_addCurrentAoiAsPolygon() {
+  var aoi = P5B_getExistingAoiIfAvailable();
+
+  if (!aoi) {
+    P5B_setStatus('No AOI found. Draw an AOI first or use P5B polygon drawing.');
+    return;
+  }
+
+  var props = P5B_buildBaseProperties('POLYGON');
+  props.name = P5B_cleanText(P5B_nameBox.getValue(), 'Current AOI');
+  props.category = 'Boundary';
+  props.icon_style = 'polygon';
+  props.source = 'Existing AOI captured by P5B';
+
+  var record = P5B_makeRecord(
+    'POLYGON',
+    'AOI Geometry',
+    [],
+    aoi,
+    props
+  );
+
+  record.name = props.name;
+  record.category = props.category;
+  record.iconStyle = props.icon_style;
+  record.source = props.source;
+
+  P5B.records.push(record);
+  P5B_refreshSavedLayer();
+
+  P5B_setStatus('Current AOI captured into P5B registry.');
+}
+
+function P5B_addCurrentMapWindowAsPolygon() {
+  var bounds = Map.getBounds();
+  var geom = ee.Geometry.Rectangle(bounds);
+
+  var west = bounds[0];
+  var south = bounds[1];
+  var east = bounds[2];
+  var north = bounds[3];
+
+  var coords = [
+    [west, south],
+    [east, south],
+    [east, north],
+    [west, north],
+    [west, south]
+  ];
+
+  var props = P5B_buildBaseProperties('POLYGON');
+  props.name = P5B_cleanText(P5B_nameBox.getValue(), 'Current map window');
+  props.category = 'Boundary';
+  props.icon_style = 'polygon';
+  props.source = 'Current map window captured by P5B';
+
+  var record = P5B_makeRecord(
+    'POLYGON',
+    'Polygon',
+    coords,
+    geom,
+    props
+  );
+
+  record.name = props.name;
+  record.category = props.category;
+  record.iconStyle = props.icon_style;
+  record.source = props.source;
+
+  P5B.records.push(record);
+  P5B_refreshSavedLayer();
+
+  P5B_setStatus('Current map window captured into P5B registry.');
+}
+
+
+// ============================================================================
+// MODULE 5B-11 — COMPACT CLICK REGISTRY
+// ============================================================================
+
+var P5B_registryPanel = ui.Panel({
+  layout: ui.Panel.Layout.flow('vertical'),
+  style: {
+    stretch: 'horizontal',
+    margin: '6px 0 0 0'
+  }
+});
+
+var P5B_registryDetailsPanel = ui.Panel({
+  layout: ui.Panel.Layout.flow('vertical'),
+  style: {
+    stretch: 'horizontal',
+    margin: '4px 0 0 0'
+  }
+});
+
+function P5B_uiHeader(text) {
+  return ui.Label({
+    value: text,
+    style: {
+      fontWeight: 'bold',
+      fontSize: '12px',
+      margin: '8px 0 4px 0'
+    }
+  });
+}
+
+function P5B_uiNote(text) {
+  return ui.Label({
+    value: text,
+    style: {
+      fontSize: '11px',
+      color: '#555',
+      whiteSpace: 'pre-wrap',
+      margin: '2px 0 4px 0'
+    }
+  });
+}
+
+function P5B_tableRow(leftText, rightText) {
+  var row = ui.Panel({
+    layout: ui.Panel.Layout.flow('horizontal'),
+    style: {
+      stretch: 'horizontal',
+      margin: '0 0 1px 0'
+    }
+  });
+
+  row.add(ui.Label({
+    value: leftText,
+    style: {
+      width: '95px',
+      fontSize: '11px',
+      fontWeight: 'bold',
+      color: '#333',
+      margin: '0 4px 0 0'
+    }
+  }));
+
+  row.add(ui.Label({
+    value: rightText,
+    style: {
+      stretch: 'horizontal',
+      fontSize: '11px',
+      color: '#222',
+      whiteSpace: 'pre-wrap',
+      margin: '0'
+    }
+  }));
+
+  return row;
+}
+
+function P5B_coordinateHeader() {
+  var row = ui.Panel({
+    layout: ui.Panel.Layout.flow('horizontal'),
+    style: {
+      stretch: 'horizontal',
+      margin: '4px 0 1px 0'
+    }
+  });
+
+  row.add(ui.Label({
+    value: '#',
+    style: {
+      width: '28px',
+      fontSize: '11px',
+      fontWeight: 'bold',
+      margin: '0'
+    }
+  }));
+
+  row.add(ui.Label({
+    value: 'Longitude',
+    style: {
+      width: '105px',
+      fontSize: '11px',
+      fontWeight: 'bold',
+      margin: '0'
+    }
+  }));
+
+  row.add(ui.Label({
+    value: 'Latitude',
+    style: {
+      width: '105px',
+      fontSize: '11px',
+      fontWeight: 'bold',
+      margin: '0'
+    }
+  }));
+
+  return row;
+}
+
+function P5B_coordinateRow(index, lon, lat) {
+  var row = ui.Panel({
+    layout: ui.Panel.Layout.flow('horizontal'),
+    style: {
+      stretch: 'horizontal',
+      margin: '0 0 1px 0'
+    }
+  });
+
+  row.add(ui.Label({
+    value: String(index),
+    style: {
+      width: '28px',
+      fontSize: '10px',
+      margin: '0'
+    }
+  }));
+
+  row.add(ui.Label({
+    value: P5B_formatCoord(lon),
+    style: {
+      width: '105px',
+      fontSize: '10px',
+      margin: '0'
+    }
+  }));
+
+  row.add(ui.Label({
+    value: P5B_formatCoord(lat),
+    style: {
+      width: '105px',
+      fontSize: '10px',
+      margin: '0'
+    }
+  }));
+
+  return row;
+}
+
+function P5B_toggleFeatureDetails(index) {
+  if (P5B.openIndex === index) {
+    P5B.openIndex = null;
+    P5B_registryDetailsPanel.clear();
+    P5B_registryDetailsPanel.add(P5B_uiNote('Details collapsed.'));
+    return;
+  }
+
+  P5B.openIndex = index;
+  P5B_renderFeatureDetails(index);
+}
+
+function P5B_makeRegistryButton(index) {
+  var record = P5B.records[index];
+
+  return ui.Button({
+    label:
+      '#' + (index + 1) +
+      '  ' + record.featureType +
+      '  |  ' + record.name,
+    onClick: function() {
+      P5B_toggleFeatureDetails(index);
+    },
+    style: {
+      stretch: 'horizontal',
+      textAlign: 'left',
+      fontSize: '11px',
+      margin: '1px 0 2px 0'
+    }
+  });
+}
+
+function P5B_renderFeatureDetails(index) {
+  P5B_registryDetailsPanel.clear();
+
+  if (index < 0 || index >= P5B.records.length) {
+    P5B_registryDetailsPanel.add(P5B_uiNote('Feature index is outside registry range.'));
+    return;
+  }
+
+  var record = P5B.records[index];
+
+  P5B_registryDetailsPanel.add(
+    P5B_uiHeader('#' + (index + 1) + ' — ' + record.name)
+  );
+
+  P5B_registryDetailsPanel.add(P5B_tableRow('Type', record.featureType));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Geometry', record.geometryType));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Category', record.category));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Icon', record.iconStyle));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Description', record.description || '—'));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Source', record.source || '—'));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Created', record.createdUtc || '—'));
+
+  if (record.editedUtc) {
+    P5B_registryDetailsPanel.add(P5B_tableRow('Edited', record.editedUtc));
+  }
+
+  P5B_registryDetailsPanel.add(P5B_tableRow('Vertices', String(record.coords.length)));
+
+  if (record.coords.length === 0) {
+    P5B_registryDetailsPanel.add(P5B_uiNote(
+      'Coordinate table not available for this captured geometry type. Export still contains the full geometry.'
+    ));
+    return;
+  }
+
+  P5B_registryDetailsPanel.add(P5B_uiHeader('Coordinate Table'));
+  P5B_registryDetailsPanel.add(P5B_coordinateHeader());
+
+  var maxRows = 80;
+
+  for (var i = 0; i < record.coords.length && i < maxRows; i++) {
+    P5B_registryDetailsPanel.add(
+      P5B_coordinateRow(i + 1, record.coords[i][0], record.coords[i][1])
+    );
+  }
+
+  if (record.coords.length > maxRows) {
+    P5B_registryDetailsPanel.add(P5B_uiNote(
+      'Showing first ' + maxRows + ' coordinate rows out of ' +
+      record.coords.length + '. Export contains full geometry.'
+    ));
+  }
+
+  P5B_registryDetailsPanel.add(P5B_uiNote(
+    'Click the same feature name again to collapse this detail view.'
+  ));
+}
+
+function P5B_refreshRegistry() {
+  P5B_registryPanel.clear();
+  P5B_registryDetailsPanel.clear();
+
+  P5B_registryPanel.add(P5B_uiHeader('Registry'));
+
+  if (P5B.records.length === 0) {
+    P5B_registryPanel.add(P5B_uiNote('No saved vector features yet.'));
+    P5B.openIndex = null;
+    return;
+  }
+
+  P5B_registryPanel.add(P5B_uiNote(
+    'Saved features: ' + P5B.records.length +
+    '\nClick a feature name to open details. Click it again to close.'
+  ));
+
+  for (var i = 0; i < P5B.records.length; i++) {
+    P5B_registryPanel.add(P5B_makeRegistryButton(i));
+  }
+
+  if (P5B.openIndex !== null &&
+      P5B.openIndex >= 0 &&
+      P5B.openIndex < P5B.records.length) {
+    P5B_renderFeatureDetails(P5B.openIndex);
+  }
+
+  P5B_registryPanel.add(P5B_registryDetailsPanel);
+}
+
+
+// ============================================================================
+// MODULE 5B-12 — EXPORT ENGINE
+// ============================================================================
+
+function P5B_exportCollection(typeFilter, suffix, fileFormat) {
+  var fc = P5B_getFeatureCollection(typeFilter);
+  var count = typeFilter ? P5B_countType(typeFilter) : P5B.records.length;
+
+  if (count === 0) {
+    P5B_setStatus('No matching P5B vector features to export.');
+    return;
+  }
+
+  var folder = P5B_getExportFolder();
+  var prefix = P5B_getExportPrefix() + '_' + suffix;
+
+  Export.table.toDrive({
+    collection: fc,
+    description: prefix + '_' + fileFormat,
+    folder: folder,
+    fileNamePrefix: prefix,
+    fileFormat: fileFormat
+  });
+
+  P5B_setStatus(
+    'P5B export task created.\n' +
+    'Format: ' + fileFormat + '\n' +
+    'Features: ' + count + '\n' +
+    'Name: ' + prefix + '\n' +
+    'Folder: ' + folder + '\n\n' +
+    'Open the Tasks tab and click Run.'
+  );
+}
+
+function P5B_countType(typeFilter) {
+  var count = 0;
+
+  for (var i = 0; i < P5B.records.length; i++) {
+    if (P5B.records[i].featureType === typeFilter) {
+      count += 1;
+    }
+  }
+
+  return count;
+}
+
+function P5B_exportAllKml() {
+  P5B_exportCollection(null, 'all_vectors', 'KML');
+}
+
+function P5B_exportAllKmz() {
+  P5B_exportCollection(null, 'all_vectors', 'KMZ');
+}
+
+function P5B_exportAllGeoJson() {
+  P5B_exportCollection(null, 'all_vectors', 'GeoJSON');
+}
+
+function P5B_exportPoiCsv() {
+  P5B_exportCollection('POI', 'points_only', 'CSV');
+}
+
+function P5B_exportPoiKml() {
+  P5B_exportCollection('POI', 'points_only', 'KML');
+}
+
+function P5B_exportPathKml() {
+  P5B_exportCollection('PATH', 'paths_only', 'KML');
+}
+
+function P5B_exportPolygonKml() {
+  P5B_exportCollection('POLYGON', 'polygons_only', 'KML');
+}
+
+
+// ============================================================================
+// MODULE 5B-13 — DOCKED ADVANCED TOOLS UI
+// ============================================================================
+
+function P5B_button(label, callback) {
+  return ui.Button({
+    label: label,
+    onClick: callback,
+    style: {
+      stretch: 'horizontal',
+      margin: '2px 0 4px 0'
+    }
+  });
+}
+
+function P5B_label(text) {
+  return ui.Label({
+    value: text,
+    style: {
+      fontWeight: 'bold',
+      margin: '10px 0 4px 0'
+    }
+  });
+}
+
+function P5B_note(text) {
+  return ui.Label({
+    value: text,
+    style: {
+      fontSize: '11px',
+      color: '#555',
+      whiteSpace: 'pre-wrap',
+      margin: '2px 0 6px 0'
+    }
+  });
+}
+
+var P5B_dockedPanel = ui.Panel({
+  layout: ui.Panel.Layout.flow('vertical'),
+  style: {
+    shown: false,
+    stretch: 'horizontal',
+    padding: '6px 0 0 0'
+  }
+});
+
+var P5B_vectorControlsPanel = ui.Panel({
+  layout: ui.Panel.Layout.flow('vertical'),
+  style: {
+    shown: true,
+    stretch: 'horizontal'
+  }
+});
+
+var P5B_exportControlsPanel = ui.Panel({
+  layout: ui.Panel.Layout.flow('vertical'),
+  style: {
+    shown: false,
+    stretch: 'horizontal'
+  }
+});
+
+function P5B_buildVectorControls() {
+  P5B_vectorControlsPanel.clear();
+
+  P5B_vectorControlsPanel.add(P5B_label('Feature Metadata'));
+  P5B_vectorControlsPanel.add(P5B_note('These fields are stored in exported KML/KMZ/GeoJSON/CSV.'));
+
+  P5B_vectorControlsPanel.add(ui.Label('Name'));
+  P5B_vectorControlsPanel.add(P5B_nameBox);
+
+  P5B_vectorControlsPanel.add(ui.Label('Description'));
+  P5B_vectorControlsPanel.add(P5B_descriptionBox);
+
+  P5B_vectorControlsPanel.add(ui.Label('Category'));
+  P5B_vectorControlsPanel.add(P5B_categorySelect);
+
+  P5B_vectorControlsPanel.add(ui.Label('Icon / style attribute'));
+  P5B_vectorControlsPanel.add(P5B_iconSelect);
+
+  P5B_vectorControlsPanel.add(P5B_label('Draw Tools'));
+
+  P5B_vectorControlsPanel.add(P5B_button('📍 Add POI: click map once', function() {
+    P5B_setMode('POI');
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('🛣 Start Path', function() {
+    P5B_setMode('PATH');
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('✅ Finish Path', function() {
+    P5B_finishPath();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('⬜ Start Polygon', function() {
+    P5B_setMode('POLYGON');
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('✅ Finish Polygon', function() {
+    P5B_finishPolygon();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('↩ Undo Last Vertex', function() {
+    P5B_undoLastVertex();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('🧹 Clear Current Vertices Only', function() {
+    P5B_clearCurrentVerticesOnly();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('✖ Cancel Current Drawing', function() {
+    P5B_cancelDrawing();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_label('Capture Existing Shapes'));
+
+  P5B_vectorControlsPanel.add(P5B_button('➕ Add Existing AOI as Polygon', function() {
+    P5B_addCurrentAoiAsPolygon();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('🗺 Add Current Map Window as Polygon', function() {
+    P5B_addCurrentMapWindowAsPolygon();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_label('Delete / Edit Tools'));
+
+  P5B_vectorControlsPanel.add(P5B_button('🗑 Delete Last Saved Feature', function() {
+    P5B_deleteLastFeature();
+  }));
+
+  P5B_vectorControlsPanel.add(ui.Label('Registry feature number'));
+  P5B_vectorControlsPanel.add(P5B_editFeatureNumberBox);
+
+  P5B_vectorControlsPanel.add(P5B_button('🗑 Delete Feature by Number', function() {
+    P5B_deleteFeatureByNumber();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('📥 Load Feature Metadata by Number', function() {
+    P5B_loadFeatureMetadataByNumber();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('📥 Load Last Feature Metadata', function() {
+    P5B_loadLastFeatureMetadata();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('✏ Update Feature Metadata by Number', function() {
+    P5B_updateFeatureMetadataByNumber();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('✏ Update Last Feature Metadata', function() {
+    P5B_updateLastFeatureMetadata();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_button('🧹 Clear All P5B Vectors', function() {
+    P5B_clearVectors();
+  }));
+
+  P5B_vectorControlsPanel.add(P5B_registryPanel);
+}
+
+function P5B_buildExportControls() {
+  P5B_exportControlsPanel.clear();
+
+  P5B_exportControlsPanel.add(P5B_label('Export Settings'));
+
+  P5B_exportControlsPanel.add(ui.Label('Google Drive folder'));
+  P5B_exportControlsPanel.add(P5B_exportFolderBox);
+
+  P5B_exportControlsPanel.add(ui.Label('File prefix'));
+  P5B_exportControlsPanel.add(P5B_exportPrefixBox);
+
+  P5B_exportControlsPanel.add(P5B_label('Google Earth Exports'));
+
+  P5B_exportControlsPanel.add(P5B_button('🌍 Export All Vectors as KML', function() {
+    P5B_exportAllKml();
+  }));
+
+  P5B_exportControlsPanel.add(P5B_button('🗜 Export All Vectors as KMZ', function() {
+    P5B_exportAllKmz();
+  }));
+
+  P5B_exportControlsPanel.add(P5B_button('📍 Export POIs Only as KML', function() {
+    P5B_exportPoiKml();
+  }));
+
+  P5B_exportControlsPanel.add(P5B_button('🛣 Export Paths Only as KML', function() {
+    P5B_exportPathKml();
+  }));
+
+  P5B_exportControlsPanel.add(P5B_button('⬜ Export Polygons Only as KML', function() {
+    P5B_exportPolygonKml();
+  }));
+
+  P5B_exportControlsPanel.add(P5B_label('GIS / Table Exports'));
+
+  P5B_exportControlsPanel.add(P5B_button('🧭 Export All Vectors as GeoJSON', function() {
+    P5B_exportAllGeoJson();
+  }));
+
+  P5B_exportControlsPanel.add(P5B_button('📊 Export POIs Only as CSV', function() {
+    P5B_exportPoiCsv();
+  }));
+
+  P5B_exportControlsPanel.add(P5B_note(
+    'Export buttons create Earth Engine Tasks. Open the Tasks tab and click Run.\n\n' +
+    'KML/KMZ: Google Earth.\n' +
+    'GeoJSON: QGIS / ArcGIS / web maps.\n' +
+    'CSV: point tables.'
+  ));
+}
+
+function P5B_buildDockedPanel() {
+  P5B_buildVectorControls();
+  P5B_buildExportControls();
+
+  P5B_dockedPanel.clear();
+
+  P5B_dockedPanel.add(ui.Label({
+    value: '📍 Part 5B Vector / KML / KMZ Tools',
+    style: {
+      fontWeight: 'bold',
+      fontSize: '13px',
+      margin: '10px 0 4px 0'
+    }
+  }));
+
+  P5B_dockedPanel.add(P5B_note(
+    'P5B is docked under Advanced Tools to conserve map space.\n' +
+    'Use the ribbon Vector / Export tabs to open or hide these tools.'
+  ));
+
+  P5B_dockedPanel.add(P5B_statusLabel);
+
+  P5B_dockedPanel.add(ui.Panel({
+    layout: ui.Panel.Layout.flow('horizontal'),
+    widgets: [
+      ui.Button({
+        label: '📍 Vector Tools',
+        onClick: P5B_showVectorTools,
+        style: {
+          stretch: 'horizontal',
+          margin: '0 2px 4px 0'
+        }
+      }),
+      ui.Button({
+        label: '📦 Export Tools',
+        onClick: P5B_showExportTools,
+        style: {
+          stretch: 'horizontal',
+          margin: '0 0 4px 2px'
+        }
+      })
+    ],
+    style: {
+      stretch: 'horizontal'
+    }
+  }));
+
+  P5B_dockedPanel.add(P5B_button('⬆ Hide P5B Tools', function() {
+    P5B_hideTools();
+  }));
+
+  P5B_dockedPanel.add(P5B_vectorControlsPanel);
+  P5B_dockedPanel.add(P5B_exportControlsPanel);
+}
+
+function P5B_showVectorTools() {
+  P5B.dockedMode = 'VECTOR';
+  P5B_safeShowAdvancedPanel();
+
+  P5B_dockedPanel.style().set('shown', true);
+  P5B_vectorControlsPanel.style().set('shown', true);
+  P5B_exportControlsPanel.style().set('shown', false);
+
+  P5B.dockedShown = true;
+
+  P5B_setStatus(
+    'P5B Vector Tools ready: POI, path, polygon, undo, delete, edit, and registry tools.'
+  );
+}
+
+function P5B_showExportTools() {
+  P5B.dockedMode = 'EXPORT';
+  P5B_safeShowAdvancedPanel();
+
+  P5B_dockedPanel.style().set('shown', true);
+  P5B_vectorControlsPanel.style().set('shown', false);
+  P5B_exportControlsPanel.style().set('shown', true);
+
+  P5B.dockedShown = true;
+
+  P5B_setStatus(
+    'P5B Export Tools ready: create KML, KMZ, GeoJSON, or CSV export tasks.'
+  );
+}
+
+function P5B_hideTools() {
+  P5B_dockedPanel.style().set('shown', false);
+  P5B.dockedShown = false;
+
+  P5B_setStatus('P5B tools hidden. Use the Vector or Export ribbon tab to reopen.');
+}
+
+
+// ============================================================================
+// MODULE 5B-14 — RIBBON INTEGRATION
+// ============================================================================
+
+function P5B_makeRibbonRow() {
+  return ui.Panel({
+    layout: ui.Panel.Layout.flow('horizontal'),
+    style: {
+      stretch: 'horizontal',
+      margin: '0 0 3px 0',
+      padding: '0'
+    }
+  });
+}
+
+function P5B_addRibbonButton(row, label, callback, widthPx) {
+  var w = widthPx || 145;
+
+  var btn = ui.Button({
+    label: label,
+    onClick: callback,
+    style: {
+      width: String(w) + 'px',
+      fontSize: '11px',
+      margin: '0 4px 0 0',
+      padding: '4px'
+    }
+  });
+
+  row.add(btn);
+  return btn;
+}
+
+function P5B_addRibbonText(text) {
+  var row = P5B_makeRibbonRow();
+
+  row.add(ui.Label({
+    value: text,
+    style: {
+      fontSize: '11px',
+      color: '#333',
+      whiteSpace: 'pre-wrap',
+      margin: '2px 4px 0 0',
+      stretch: 'horizontal'
+    }
+  }));
+
+  ribbonContentPanel.add(row);
+}
+
+function P5B_prepareRibbonContent() {
+  try {
+    ribbonContentPanel.setLayout(ui.Panel.Layout.flow('vertical'));
+    ribbonContentPanel.style().set({
+      stretch: 'horizontal',
+      padding: '4px 0 0 0'
+    });
+  } catch (err) {}
+}
+
+function P5B_addRibbonReadyMessage() {
+  try {
+    P5B_addRibbonText(ribbonMessage.getValue());
+  } catch (err) {}
+}
+
+function showRibbonTab(tabName) {
+  ribbonActiveTab = tabName;
+
+  try {
+    refreshRibbonButtonStyles();
+    clearRibbonContent();
+    P5B_prepareRibbonContent();
+  } catch (err) {
+    print('Ribbon refresh issue:', err);
+  }
+
+  if (tabName === 'MAIN') {
+    var mainRow = P5B_makeRibbonRow();
+
+    P5B_addRibbonButton(mainRow, '🏠 Show Main Panel', function() {
+      try {
+        panel.style().set('shown', true);
+      } catch (err) {}
+      P5B_setStatus('Main panel shown.');
+    }, 155);
+
+    P5B_addRibbonButton(mainRow, '⬆ Hide Main Panel', function() {
+      try {
+        panel.style().set('shown', false);
+      } catch (err) {}
+      P5B_setStatus('Main panel hidden. Ribbon remains available.');
+    }, 155);
+
+    ribbonContentPanel.add(mainRow);
+    P5B_addRibbonText('Main controls: AOI, P1/P2 products, build workflow.');
+  }
+
+  if (tabName === 'SCENES') {
+    var scenesRow = P5B_makeRibbonRow();
+
+    P5B_addRibbonButton(scenesRow, '🛰 Build / Refresh', function() {
+      try {
+        buildSelectedScenes();
+      } catch (err) {
+        P5B_setStatus('Scene build failed: ' + err);
+      }
+    }, 155);
+
+    P5B_addRibbonButton(scenesRow, '🧹 Clear AOI / Layers', function() {
+      try {
+        clearBtn.onClick();
+      } catch (err) {
+        P5B_setStatus('Use the left-panel clear button if this shortcut does not respond.');
+      }
+    }, 165);
+
+    ribbonContentPanel.add(scenesRow);
+    P5B_addRibbonText('Scene tools operate on your current drawn AOI.');
+  }
+
+  if (tabName === 'TERRAIN') {
+    var terrainRow = P5B_makeRibbonRow();
+
+    P5B_addRibbonButton(terrainRow, '⛰ Show Advanced', function() {
+      P5B_safeShowAdvancedPanel();
+      P5B_setStatus('Advanced tools shown.');
+    }, 150);
+
+    P5B_addRibbonButton(terrainRow, '⬇ Hide Advanced', function() {
+      try {
+        advancedPanel.style().set('shown', false);
+      } catch (err) {}
+      P5B_setStatus('Advanced tools hidden.');
+    }, 150);
+
+    ribbonContentPanel.add(terrainRow);
+    P5B_addRibbonText('Terrain tools: DSM, slope, hillshade, lowland/elevation masks.');
+  }
+
+  if (tabName === 'STRETCH') {
+    var stretchRow = P5B_makeRibbonRow();
+
+    P5B_addRibbonButton(stretchRow, '🌈 Show Stretch', function() {
+      P5B_safeShowAdvancedPanel();
+      P5B_setStatus('Stretch tools are in the advanced panel.');
+    }, 150);
+
+    P5B_addRibbonButton(stretchRow, '⬆ Hide P5B', function() {
+      P5B_hideTools();
+    }, 125);
+
+    ribbonContentPanel.add(stretchRow);
+    P5B_addRibbonText('Stretch tools adjust display only. They do not change raster values or exported data.');
+  }
+
+  if (tabName === 'VECTORS') {
+    var vectorRow1 = P5B_makeRibbonRow();
+
+    P5B_addRibbonButton(vectorRow1, '📍 Open Vectors', function() {
+      P5B_showVectorTools();
+    }, 145);
+
+    P5B_addRibbonButton(vectorRow1, '📦 Open Export', function() {
+      P5B_showExportTools();
+    }, 135);
+
+    P5B_addRibbonButton(vectorRow1, '⬆ Hide P5B', function() {
+      P5B_hideTools();
+    }, 120);
+
+    ribbonContentPanel.add(vectorRow1);
+
+    var vectorRow2 = P5B_makeRibbonRow();
+
+    P5B_addRibbonButton(vectorRow2, '↩ Undo Vertex', function() {
+      P5B_undoLastVertex();
+    }, 140);
+
+    P5B_addRibbonButton(vectorRow2, '✖ Cancel Drawing', function() {
+      P5B_cancelDrawing();
+    }, 150);
+
+    P5B_addRibbonButton(vectorRow2, '🗑 Delete Last', function() {
+      P5B_deleteLastFeature();
+    }, 130);
+
+    P5B_addRibbonButton(vectorRow2, '🧹 Clear All', function() {
+      P5B_clearVectors();
+    }, 120);
+
+    ribbonContentPanel.add(vectorRow2);
+
+    P5B_addRibbonText(
+      'P5B is docked under Advanced Tools: POI, path, polygon, undo/delete/edit, compact registry, and vector exports.'
+    );
+  }
+
+  if (tabName === 'EXPORT') {
+    var exportRow = P5B_makeRibbonRow();
+
+    P5B_addRibbonButton(exportRow, '📦 Open Export', function() {
+      P5B_showExportTools();
+    }, 135);
+
+    P5B_addRibbonButton(exportRow, '📍 Open Vectors', function() {
+      P5B_showVectorTools();
+    }, 145);
+
+    P5B_addRibbonButton(exportRow, '⬆ Hide P5B', function() {
+      P5B_hideTools();
+    }, 120);
+
+    ribbonContentPanel.add(exportRow);
+    P5B_addRibbonText('P5B vector exports create Google Drive Tasks for KML, KMZ, GeoJSON, and CSV.');
+  }
+
+  if (tabName === 'HELP') {
+    P5B_addRibbonText(
+      'P5B workflow:\n' +
+      '1. Open Vectors.\n' +
+      '2. Set name/category/icon.\n' +
+      '3. Add POI, start path, or start polygon.\n' +
+      '4. Use Undo Vertex before finishing if you misclick.\n' +
+      '5. Finish path/polygon.\n' +
+      '6. Use registry rows to open/collapse details.\n' +
+      '7. Use Export tab for KML/KMZ/GeoJSON/CSV.\n\n' +
+      'No floating P5B map panel is used in this unified module.'
+    );
+  }
+
+  P5B_addRibbonReadyMessage();
+}
+
+
+// ============================================================================
+// MODULE 5B-15 — INIT
+// ============================================================================
+
+P5B_attachMapClickHandler();
+P5B_buildDockedPanel();
+
+try {
+  advancedPanel.add(P5B_dockedPanel);
+} catch (err) {
+  P5B_safePrint('P5B docked panel attach skipped or already attached:', err);
+}
+
+P5B_hideTools();
+P5B_refreshRegistry();
+P5B_refreshSavedLayer();
+
+try {
+  showRibbonTab('VECTORS');
+} catch (err) {
+  P5B_safePrint('P5B ribbon init skipped:', err);
+}
+
+P5B_safePrint('Part 5B loaded: unified vector / KML / KMZ manager v1.');
+
+
+// ============================================================================
+// PART 5B — POI COORDINATE TABLE FIX v1.1
+// Safe append patch after "PART 5B — UNIFIED VECTOR / KML / KMZ MANAGER v1"
+//
+// Purpose:
+// - Fixes POI registry detail tables showing NaN / NaN for longitude/latitude.
+// - Keeps POI geometry storage unchanged.
+// - Uses the point center coordinate as the coordinate table row.
+// - Rounds displayed coordinates to 6 decimals.
+// - Does not change drawing, exports, AOI, radar, terrain, stretch, or contours.
+//
+// Why this is needed:
+// - POI records store coords as [lon, lat].
+// - Path/polygon records store coords as [[lon, lat], [lon, lat], ...].
+// - The original registry renderer assumed every geometry had an array of rows.
+// - This patch adds a geometry-aware coordinate display helper.
+// ============================================================================
+
+
+// ============================================================================
+// MODULE 5B-v1.1-01 — COORDINATE DISPLAY NORMALIZER
+// ============================================================================
+
+var P5B_UNIFIED_PATCH_VERSION_1_1 = 'Part_5B_Unified_POI_Coordinate_Table_Fix_v1_1';
+
+function P5B_getDisplayCoordinateRows(record) {
+  if (!record || !record.coords) {
+    return [];
+  }
+
+  // POI / Point storage: [lon, lat]
+  if (record.geometryType === 'Point') {
+    if (record.coords.length >= 2 &&
+        typeof record.coords[0] === 'number' &&
+        typeof record.coords[1] === 'number') {
+      return [[record.coords[0], record.coords[1]]];
+    }
+  }
+
+  // Path / Polygon storage: [[lon, lat], [lon, lat], ...]
+  if (record.coords.length > 0 &&
+      record.coords[0] instanceof Array &&
+      record.coords[0].length >= 2) {
+    return record.coords;
+  }
+
+  return [];
+}
+
+function P5B_getDisplayVertexCount(record) {
+  var rows = P5B_getDisplayCoordinateRows(record);
+  return rows.length;
+}
+
+
+// ============================================================================
+// MODULE 5B-v1.1-02 — OVERRIDE FEATURE DETAILS RENDERER
+// ============================================================================
+
+function P5B_renderFeatureDetails(index) {
+  P5B_registryDetailsPanel.clear();
+
+  if (index < 0 || index >= P5B.records.length) {
+    P5B_registryDetailsPanel.add(P5B_uiNote('Feature index is outside registry range.'));
+    return;
+  }
+
+  var record = P5B.records[index];
+  var displayRows = P5B_getDisplayCoordinateRows(record);
+
+  P5B_registryDetailsPanel.add(
+    P5B_uiHeader('#' + (index + 1) + ' — ' + record.name)
+  );
+
+  P5B_registryDetailsPanel.add(P5B_tableRow('Type', record.featureType));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Geometry', record.geometryType));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Category', record.category));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Icon', record.iconStyle));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Description', record.description || '—'));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Source', record.source || '—'));
+  P5B_registryDetailsPanel.add(P5B_tableRow('Created', record.createdUtc || '—'));
+
+  if (record.editedUtc) {
+    P5B_registryDetailsPanel.add(P5B_tableRow('Edited', record.editedUtc));
+  }
+
+  // For POI this now correctly shows 1, not 2.
+  P5B_registryDetailsPanel.add(P5B_tableRow('Vertices', String(P5B_getDisplayVertexCount(record))));
+
+  if (displayRows.length === 0) {
+    P5B_registryDetailsPanel.add(P5B_uiNote(
+      'Coordinate table not available for this captured geometry type. Export still contains the full geometry.'
+    ));
+    return;
+  }
+
+  P5B_registryDetailsPanel.add(P5B_uiHeader('Coordinate Table'));
+  P5B_registryDetailsPanel.add(P5B_coordinateHeader());
+
+  var maxRows = 80;
+
+  for (var i = 0; i < displayRows.length && i < maxRows; i++) {
+    P5B_registryDetailsPanel.add(
+      P5B_coordinateRow(i + 1, displayRows[i][0], displayRows[i][1])
+    );
+  }
+
+  if (displayRows.length > maxRows) {
+    P5B_registryDetailsPanel.add(P5B_uiNote(
+      'Showing first ' + maxRows + ' coordinate rows out of ' +
+      displayRows.length + '. Export contains full geometry.'
+    ));
+  }
+
+  if (record.geometryType === 'Point') {
+    P5B_registryDetailsPanel.add(P5B_uiNote(
+      'POI coordinate is the center of the displayed marker. Marker size is only visual; the stored geometry remains a point.'
+    ));
+  }
+
+  P5B_registryDetailsPanel.add(P5B_uiNote(
+    'Click the same feature name again to collapse this detail view.'
+  ));
+}
+
+
+// ============================================================================
+// MODULE 5B-v1.1-03 — REFRESH CURRENT OPEN REGISTRY DETAIL
+// ============================================================================
+
+try {
+  if (typeof P5B_refreshRegistry === 'function') {
+    P5B_refreshRegistry();
+  }
+
+  if (typeof P5B_setStatus === 'function') {
+    P5B_setStatus(
+      'P5B v1.1 loaded: POI coordinate table fixed. POI rows now show center longitude/latitude.'
+    );
+  }
+} catch (err) {
+  print('P5B v1.1 coordinate patch init note:', err);
+}
+
+print('Part 5B v1.1 patch loaded: POI coordinate table fix enabled.');
+
+
+// ============================================================================
+// PART 5C — VECTOR IMPORT MANAGER v1
+// Safe append module after:
+//   PART 5B — UNIFIED VECTOR / KML / KMZ MANAGER v1
+//   Optional: Part 5B POI Coordinate Table Fix v1.1
+//
+// Purpose:
+// - Adds GeoJSON paste import.
+// - Adds Earth Engine FeatureCollection asset import.
+// - Converts imported Point / LineString / Polygon geometry into normal P5B
+//   registry records.
+// - Imported records can be viewed, edited, deleted, and exported through
+//   the existing P5B tools.
+// - Supports FeatureCollection, Feature, Geometry, MultiPoint,
+//   MultiLineString, MultiPolygon, and GeometryCollection.
+// - KML/KMZ direct parsing is intentionally not included.
+//   Recommended KML/KMZ workflow:
+//      KML/KMZ -> upload/convert to Earth Engine table asset -> import by asset ID.
+//
+// Install:
+//   Paste this entire module at the bottom of the script, after Part 5B.
+// ============================================================================
+
+
+// ============================================================================
+// MODULE 5C-00 — NAMESPACE / STATE
+// ============================================================================
+
+var P5C = {
+  version: 'Part_5C_Vector_Import_Manager_v1_2026_06_11',
+  importedCount: 0,
+  lastImportSource: '',
+  maxAssetFeaturesDefault: 250
+};
+
+
+// ============================================================================
+// MODULE 5C-01 — SAFETY / STATUS HELPERS
+// ============================================================================
+
+function P5C_hasP5B() {
+  return (
+    typeof P5B !== 'undefined' &&
+    typeof P5B_makeRecord === 'function' &&
+    typeof P5B_refreshSavedLayer === 'function' &&
+    typeof P5B_setStatus === 'function' &&
+    typeof P5B_cleanText === 'function'
+  );
+}
+
+function P5C_status(message) {
+  try {
+    if (typeof P5B_setStatus === 'function') {
+      P5B_setStatus(message);
+      return;
+    }
+  } catch (err) {}
+
+  try {
+    if (typeof statusLabel !== 'undefined') {
+      statusLabel.setValue(message);
+    }
+  } catch (err2) {}
+
+  try {
+    print(message);
+  } catch (err3) {}
+}
+
+function P5C_print(label, value) {
+  try {
+    if (value !== undefined) {
+      print(label, value);
+    } else {
+      print(label);
+    }
+  } catch (err) {}
+}
+
+function P5C_cleanText(value, fallback) {
+  try {
+    return P5B_cleanText(value, fallback);
+  } catch (err) {
+    if (value === null || value === undefined) {
+      return fallback;
+    }
+
+    var text = String(value).trim();
+    return text.length === 0 ? fallback : text;
+  }
+}
+
+function P5C_parsePositiveInt(value, fallback) {
+  var n = parseInt(value, 10);
+
+  if (isNaN(n) || n < 1) {
+    return fallback;
+  }
+
+  return n;
+}
+
+function P5C_getProperty(props, keys, fallback) {
+  if (!props) {
+    return fallback;
+  }
+
+  for (var i = 0; i < keys.length; i++) {
+    if (props[keys[i]] !== undefined &&
+        props[keys[i]] !== null &&
+        String(props[keys[i]]).trim().length > 0) {
+      return String(props[keys[i]]).trim();
+    }
+  }
+
+  return fallback;
+}
+
+function P5C_getImportCategory(props) {
+  var propCategory = P5C_getProperty(
+    props,
+    ['category', 'Category', 'CATEGORY', 'type', 'Type', 'class', 'Class'],
+    ''
+  );
+
+  if (propCategory) {
+    return propCategory;
+  }
+
+  try {
+    return P5C_importCategorySelect.getValue();
+  } catch (err) {
+    return 'Imported';
+  }
+}
+
+function P5C_getImportIcon(props) {
+  var propIcon = P5C_getProperty(
+    props,
+    ['icon_style', 'icon', 'Icon', 'style', 'Style'],
+    ''
+  );
+
+  if (propIcon) {
+    return propIcon;
+  }
+
+  try {
+    return P5C_importIconSelect.getValue();
+  } catch (err) {
+    return 'blue-pin';
+  }
+}
+
+
+// ============================================================================
+// MODULE 5C-02 — GEOMETRY HELPERS
+// ============================================================================
+
+function P5C_makeGeometry(geometryType, coords) {
+  if (geometryType === 'Point') {
+    return ee.Geometry.Point(coords);
+  }
+
+  if (geometryType === 'LineString') {
+    return ee.Geometry.LineString(coords);
+  }
+
+  if (geometryType === 'Polygon') {
+    return ee.Geometry.Polygon(coords);
+  }
+
+  return null;
+}
+
+function P5C_exteriorPolygonRing(coords) {
+  if (!coords || coords.length === 0) {
+    return [];
+  }
+
+  return coords[0];
+}
+
+function P5C_normalizePointCoords(coords) {
+  if (!coords || coords.length < 2) {
+    return null;
+  }
+
+  return [Number(coords[0]), Number(coords[1])];
+}
+
+function P5C_normalizeLineCoords(coords) {
+  var rows = [];
+
+  if (!coords) {
+    return rows;
+  }
+
+  for (var i = 0; i < coords.length; i++) {
+    if (coords[i] && coords[i].length >= 2) {
+      rows.push([Number(coords[i][0]), Number(coords[i][1])]);
+    }
+  }
+
+  return rows;
+}
+
+function P5C_normalizePolygonCoords(coords) {
+  return P5C_normalizeLineCoords(P5C_exteriorPolygonRing(coords));
+}
+
+
+// ============================================================================
+// MODULE 5C-03 — RECORD CREATION FROM GEOJSON-LIKE FEATURES
+// ============================================================================
+
+function P5C_buildImportProperties(featureType, props, importSource, fallbackName) {
+  var name = P5C_getProperty(
+    props,
+    ['name', 'Name', 'NAME', 'title', 'Title', 'TITLE', 'label', 'Label', 'id', 'ID'],
+    fallbackName
+  );
+
+  var description = P5C_getProperty(
+    props,
+    ['description', 'Description', 'DESC', 'desc', 'notes', 'Notes', 'note', 'Note'],
+    ''
+  );
+
+  var category = P5C_getImportCategory(props);
+  var iconStyle = P5C_getImportIcon(props);
+
+  var out = P5B_buildBaseProperties(featureType);
+
+  out.name = name;
+  out.description = description;
+  out.category = category;
+  out.icon_style = iconStyle;
+  out.display_color = P5B_colorForCategory(category);
+  out.source = importSource;
+  out.imported_utc = new Date().toISOString();
+
+  // Preserve simple source properties with src_ prefix for export.
+  if (props) {
+    for (var key in props) {
+      if (props.hasOwnProperty(key)) {
+        var value = props[key];
+
+        if (value === null || value === undefined) {
+          out['src_' + key] = '';
+        } else if (typeof value === 'object') {
+          out['src_' + key] = JSON.stringify(value);
+        } else {
+          out['src_' + key] = String(value);
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+function P5C_createRecord(featureType, geometryType, displayCoords, eeGeometry, props, importSource, fallbackName) {
+  var outProps = P5C_buildImportProperties(featureType, props, importSource, fallbackName);
+
+  if (featureType === 'POI' && displayCoords && displayCoords.length >= 2) {
+    outProps.longitude = displayCoords[0];
+    outProps.latitude = displayCoords[1];
+  }
+
+  if ((featureType === 'PATH' || featureType === 'POLYGON') && displayCoords) {
+    outProps.vertex_count = displayCoords.length;
+  }
+
+  var record = P5B_makeRecord(
+    featureType,
+    geometryType,
+    displayCoords,
+    eeGeometry,
+    outProps
+  );
+
+  record.name = outProps.name;
+  record.description = outProps.description;
+  record.category = outProps.category;
+  record.iconStyle = outProps.icon_style;
+  record.source = outProps.source;
+
+  return record;
+}
+
+function P5C_recordsFromGeoJsonGeometry(geomObj, props, importSource, fallbackName) {
+  var records = [];
+
+  if (!geomObj || !geomObj.type) {
+    return records;
+  }
+
+  var type = geomObj.type;
+  var coords = geomObj.coordinates;
+
+  if (type === 'Point') {
+    var pointCoords = P5C_normalizePointCoords(coords);
+
+    if (pointCoords) {
+      records.push(P5C_createRecord(
+        'POI',
+        'Point',
+        pointCoords,
+        ee.Geometry.Point(pointCoords),
+        props,
+        importSource,
+        fallbackName
+      ));
+    }
+
+    return records;
+  }
+
+  if (type === 'MultiPoint') {
+    for (var mp = 0; mp < coords.length; mp++) {
+      var mpCoords = P5C_normalizePointCoords(coords[mp]);
+
+      if (mpCoords) {
+        records.push(P5C_createRecord(
+          'POI',
+          'Point',
+          mpCoords,
+          ee.Geometry.Point(mpCoords),
+          props,
+          importSource,
+          fallbackName + ' point ' + (mp + 1)
+        ));
+      }
+    }
+
+    return records;
+  }
+
+  if (type === 'LineString') {
+    var lineCoords = P5C_normalizeLineCoords(coords);
+
+    if (lineCoords.length >= 2) {
+      records.push(P5C_createRecord(
+        'PATH',
+        'LineString',
+        lineCoords,
+        ee.Geometry.LineString(lineCoords),
+        props,
+        importSource,
+        fallbackName
+      ));
+    }
+
+    return records;
+  }
+
+  if (type === 'MultiLineString') {
+    for (var ml = 0; ml < coords.length; ml++) {
+      var mlCoords = P5C_normalizeLineCoords(coords[ml]);
+
+      if (mlCoords.length >= 2) {
+        records.push(P5C_createRecord(
+          'PATH',
+          'LineString',
+          mlCoords,
+          ee.Geometry.LineString(mlCoords),
+          props,
+          importSource,
+          fallbackName + ' path ' + (ml + 1)
+        ));
+      }
+    }
+
+    return records;
+  }
+
+  if (type === 'Polygon') {
+    var polyCoords = P5C_normalizePolygonCoords(coords);
+
+    if (polyCoords.length >= 3) {
+      records.push(P5C_createRecord(
+        'POLYGON',
+        'Polygon',
+        polyCoords,
+        ee.Geometry.Polygon(coords),
+        props,
+        importSource,
+        fallbackName
+      ));
+    }
+
+    return records;
+  }
+
+  if (type === 'MultiPolygon') {
+    for (var pg = 0; pg < coords.length; pg++) {
+      var singlePolygon = coords[pg];
+      var mpgCoords = P5C_normalizePolygonCoords(singlePolygon);
+
+      if (mpgCoords.length >= 3) {
+        records.push(P5C_createRecord(
+          'POLYGON',
+          'Polygon',
+          mpgCoords,
+          ee.Geometry.Polygon(singlePolygon),
+          props,
+          importSource,
+          fallbackName + ' polygon ' + (pg + 1)
+        ));
+      }
+    }
+
+    return records;
+  }
+
+  if (type === 'GeometryCollection') {
+    var geoms = geomObj.geometries || [];
+
+    for (var g = 0; g < geoms.length; g++) {
+      var childRecords = P5C_recordsFromGeoJsonGeometry(
+        geoms[g],
+        props,
+        importSource,
+        fallbackName + ' geometry ' + (g + 1)
+      );
+
+      for (var cr = 0; cr < childRecords.length; cr++) {
+        records.push(childRecords[cr]);
+      }
+    }
+
+    return records;
+  }
+
+  return records;
+}
+
+function P5C_recordsFromGeoJsonObject(obj, importSource) {
+  var records = [];
+
+  if (!obj || !obj.type) {
+    return records;
+  }
+
+  if (obj.type === 'FeatureCollection') {
+    var features = obj.features || [];
+
+    for (var i = 0; i < features.length; i++) {
+      var featureRecords = P5C_recordsFromGeoJsonObject(
+        features[i],
+        importSource
+      );
+
+      for (var fr = 0; fr < featureRecords.length; fr++) {
+        records.push(featureRecords[fr]);
+      }
+    }
+
+    return records;
+  }
+
+  if (obj.type === 'Feature') {
+    var props = obj.properties || {};
+    var fallbackName = 'Imported feature ' + (P5B.records.length + records.length + 1);
+
+    return P5C_recordsFromGeoJsonGeometry(
+      obj.geometry,
+      props,
+      importSource,
+      fallbackName
+    );
+  }
+
+  // Bare Geometry object.
+  if (obj.coordinates || obj.geometries) {
+    return P5C_recordsFromGeoJsonGeometry(
+      obj,
+      {},
+      importSource,
+      'Imported geometry ' + (P5B.records.length + 1)
+    );
+  }
+
+  return records;
+}
+
+function P5C_addRecords(records, importSource) {
+  if (!records || records.length === 0) {
+    P5C_status('Import completed, but no supported vector geometries were found.');
+    return;
+  }
+
+  for (var i = 0; i < records.length; i++) {
+    P5B.records.push(records[i]);
+  }
+
+  P5C.importedCount += records.length;
+  P5C.lastImportSource = importSource;
+
+  P5B_refreshSavedLayer();
+
+  P5C_status(
+    'Import successful.\n' +
+    'Source: ' + importSource + '\n' +
+    'Imported records: ' + records.length + '\n' +
+    'Total P5B records: ' + P5B.records.length
+  );
+}
+
+
+// ============================================================================
+// MODULE 5C-04 — GEOJSON TEXT IMPORT
+// ============================================================================
+
+function P5C_importGeoJsonText() {
+  if (!P5C_hasP5B()) {
+    P5C_status('Part 5B is required before Part 5C import tools can run.');
+    return;
+  }
+
+  var text = P5C_geoJsonTextBox.getValue();
+
+  if (!text || String(text).trim().length === 0) {
+    P5C_status(
+      'Paste GeoJSON text first. For long files, minified one-line GeoJSON works best in the GEE text box.'
+    );
+    return;
+  }
+
+  var obj;
+
+  try {
+    obj = JSON.parse(text);
+  } catch (err) {
+    P5C_status('GeoJSON parse failed: ' + err);
+    return;
+  }
+
+  var records = P5C_recordsFromGeoJsonObject(obj, 'Pasted GeoJSON');
+  P5C_addRecords(records, 'Pasted GeoJSON');
+}
+
+
+// ============================================================================
+// MODULE 5C-05 — EARTH ENGINE FEATURECOLLECTION ASSET IMPORT
+// ============================================================================
+
+function P5C_importFeatureCollectionAsset() {
+  if (!P5C_hasP5B()) {
+    P5C_status('Part 5B is required before Part 5C import tools can run.');
+    return;
+  }
+
+  var assetId = P5C_cleanText(P5C_assetIdBox.getValue(), '');
+
+  if (!assetId) {
+    P5C_status(
+      'Enter an Earth Engine FeatureCollection asset ID first.\n' +
+      'Example: users/your_name/site_boundaries'
+    );
+    return;
+  }
+
+  var maxFeatures = P5C_parsePositiveInt(
+    P5C_assetLimitBox.getValue(),
+    P5C.maxAssetFeaturesDefault
+  );
+
+  P5C_status(
+    'Loading FeatureCollection asset...\n' +
+    'Asset: ' + assetId + '\n' +
+    'Limit: ' + maxFeatures
+  );
+
+  var fc;
+
+  try {
+    fc = ee.FeatureCollection(assetId).limit(maxFeatures);
+  } catch (err) {
+    P5C_status('Could not create FeatureCollection from asset ID: ' + err);
+    return;
+  }
+
+  fc.evaluate(function(result) {
+    if (!result || !result.features) {
+      P5C_status(
+        'Asset evaluate completed, but no features were returned.\n' +
+        'Check the asset ID and permissions.'
+      );
+      return;
+    }
+
+    var geojson = {
+      type: 'FeatureCollection',
+      features: result.features
+    };
+
+    var records = P5C_recordsFromGeoJsonObject(
+      geojson,
+      'Earth Engine asset: ' + assetId
+    );
+
+    P5C_addRecords(records, 'Earth Engine asset: ' + assetId);
+  });
+}
+
+
+// ============================================================================
+// MODULE 5C-06 — IMPORT UI WIDGETS
+// ============================================================================
+
+var P5C_importPanel = ui.Panel({
+  layout: ui.Panel.Layout.flow('vertical'),
+  style: {
+    stretch: 'horizontal',
+    margin: '8px 0 0 0',
+    padding: '0'
+  }
+});
+
+var P5C_geoJsonTextBox = ui.Textbox({
+  placeholder: 'Paste minified GeoJSON here: FeatureCollection / Feature / Geometry',
+  value: '',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5C_assetIdBox = ui.Textbox({
+  placeholder: 'Earth Engine FeatureCollection asset ID',
+  value: '',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5C_assetLimitBox = ui.Textbox({
+  placeholder: 'Max features to import',
+  value: String(P5C.maxAssetFeaturesDefault),
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5C_importCategorySelect = ui.Select({
+  items: P5B_CATEGORY_OPTIONS,
+  value: 'General POI',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+var P5C_importIconSelect = ui.Select({
+  items: P5B_ICON_OPTIONS,
+  value: 'blue-pin',
+  style: {
+    stretch: 'horizontal',
+    margin: '2px 0 6px 0'
+  }
+});
+
+function P5C_button(label, callback) {
+  return ui.Button({
+    label: label,
+    onClick: callback,
+    style: {
+      stretch: 'horizontal',
+      margin: '2px 0 4px 0'
+    }
+  });
+}
+
+function P5C_header(text) {
+  return ui.Label({
+    value: text,
+    style: {
+      fontWeight: 'bold',
+      margin: '10px 0 4px 0'
+    }
+  });
+}
+
+function P5C_note(text) {
+  return ui.Label({
+    value: text,
+    style: {
+      fontSize: '11px',
+      color: '#555',
+      whiteSpace: 'pre-wrap',
+      margin: '2px 0 6px 0'
+    }
+  });
+}
+
+function P5C_buildImportPanel() {
+  P5C_importPanel.clear();
+
+  P5C_importPanel.add(P5C_header('Import Tools'));
+
+  P5C_importPanel.add(P5C_note(
+    'Imported features become normal P5B records. They can be viewed in the registry, edited, deleted, and exported.'
+  ));
+
+  P5C_importPanel.add(P5C_header('Default Import Styling'));
+  P5C_importPanel.add(P5C_note(
+    'If imported features already contain category/icon properties, those properties are used. Otherwise these defaults are applied.'
+  ));
+
+  P5C_importPanel.add(ui.Label('Default category'));
+  P5C_importPanel.add(P5C_importCategorySelect);
+
+  P5C_importPanel.add(ui.Label('Default icon / style'));
+  P5C_importPanel.add(P5C_importIconSelect);
+
+  P5C_importPanel.add(P5C_header('GeoJSON Text Import'));
+  P5C_importPanel.add(P5C_note(
+    'Supports FeatureCollection, Feature, Geometry, MultiPoint, MultiLineString, MultiPolygon, and GeometryCollection.\n' +
+    'For long files, paste minified one-line GeoJSON.'
+  ));
+
+  P5C_importPanel.add(P5C_geoJsonTextBox);
+
+  P5C_importPanel.add(P5C_button('⬇ Import Pasted GeoJSON', function() {
+    P5C_importGeoJsonText();
+  }));
+
+  P5C_importPanel.add(P5C_header('Earth Engine Asset Import'));
+
+  P5C_importPanel.add(P5C_note(
+    'Use this for KML/KMZ after uploading or converting it into an Earth Engine FeatureCollection/table asset.\n' +
+    'Example: users/your_name/site_boundaries'
+  ));
+
+  P5C_importPanel.add(ui.Label('FeatureCollection asset ID'));
+  P5C_importPanel.add(P5C_assetIdBox);
+
+  P5C_importPanel.add(ui.Label('Max features'));
+  P5C_importPanel.add(P5C_assetLimitBox);
+
+  P5C_importPanel.add(P5C_button('⬇ Import FeatureCollection Asset', function() {
+    P5C_importFeatureCollectionAsset();
+  }));
+
+  P5C_importPanel.add(P5C_header('KML / KMZ Note'));
+
+  P5C_importPanel.add(P5C_note(
+    'Direct KML/KMZ parsing is not included in this script because KML is XML and KMZ is zipped XML.\n\n' +
+    'Recommended workflow:\n' +
+    '1. Upload/convert KML/KMZ into a GEE table asset.\n' +
+    '2. Paste the FeatureCollection asset ID above.\n' +
+    '3. Import into P5B registry.'
+  ));
+}
+
+
+// ============================================================================
+// MODULE 5C-07 — ATTACH IMPORT PANEL TO P5B EXPORT TOOLS
+// ============================================================================
+
+function P5C_attachImportTools() {
+  if (!P5C_hasP5B()) {
+    P5C_status('Part 5C could not attach because Part 5B was not found.');
+    return;
+  }
+
+  P5C_buildImportPanel();
+
+  try {
+    P5B_exportControlsPanel.add(P5C_importPanel);
+  } catch (err) {
+    P5C_print('Part 5C import panel attach skipped or already attached:', err);
+  }
+}
+
+
+// ============================================================================
+// MODULE 5C-08 — OPTIONAL RIBBON MESSAGE UPDATE
+// ============================================================================
+
+function P5C_showImportTools() {
+  try {
+    P5B_showExportTools();
+  } catch (err) {}
+
+  P5C_status(
+    'Part 5C Import Tools are under P5B Export Tools. Scroll to Import Tools for GeoJSON and FeatureCollection asset import.'
+  );
+}
+
+
+// ============================================================================
+// MODULE 5C-09 — INIT
+// ============================================================================
+
+P5C_attachImportTools();
+
+try {
+  P5C_status(
+    'Part 5C loaded: GeoJSON text import and FeatureCollection asset import enabled under P5B Export Tools.'
+  );
+} catch (err) {}
+
+print('Part 5C loaded: vector import manager v1.');
