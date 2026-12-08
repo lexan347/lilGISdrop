@@ -1,0 +1,5144 @@
+//Section 01//
+
+/****
+GEE Exotic Radar Mask Explorer
+Clean Restart v0.7 — Parts 1 + 2 Integrated
+
+Purpose:
+- Restore Any Scene behavior.
+- Fixed left panel.
+- No fixed AOI.
+- No automatic map recenter after settings/build changes.
+- Two named drawing layers:
+  1) AOI
+  2) sampleZone
+- AOI = image search boundary.
+- sampleZone = optional site/crop/anomaly extraction boundary.
+- P1/P2 radar scene builder:
+  - Sentinel-1 monthly / ±15 / ±30 day windows
+  - ALOS PALSAR annual mosaics
+- Stable layer placeholders to avoid duplicate layer buildup.
+
+Part 3 will add:
+- Change layer
+- High/low/manual mask layer
+- sampleZone statistics
+****/
+
+
+// =====================================================
+// MODULE 00 — PROJECT SETTINGS
+// v0.7.3 SAFE DATASET INITIALIZATION
+// =====================================================
+
+var PROJECT_NAME = 'GEE Exotic Radar Mask Explorer';
+
+var DEFAULT_CENTER = [-98.5795, 39.8283];
+var DEFAULT_ZOOM = 4;
+
+var EXPORT_SCALE_SENTINEL1 = 10;
+var EXPORT_SCALE_ALOS = 25;
+
+var SENTINEL1_GRD = 'COPERNICUS/S1_GRD';
+var ALOS_SAR_OLD = 'JAXA/ALOS/PALSAR/YEARLY/SAR';
+var ALOS_SAR_EPOCH = 'JAXA/ALOS/PALSAR/YEARLY/SAR_EPOCH';
+
+// Do not initialize ALOS ImageCollections globally.
+// ALOS is opened only inside buildAlosStack() when ALOS is selected.
+
+var activeRoi = null;
+var roiVersion = 0;
+var activeSampleZone = null;
+var activeDrawTarget = 'AOI';
+
+var p1Scene = null;
+var p2Scene = null;
+
+var useSatelliteBasemap = false;
+var applySpeckleSmoothing = true;
+
+Map.setOptions('ROADMAP');
+Map.setCenter(DEFAULT_CENTER[0], DEFAULT_CENTER[1], DEFAULT_ZOOM);
+
+
+// =====================================================
+// MODULE 01 — BASIC OPTION LISTS
+// =====================================================
+
+var CURRENT_YEAR = new Date().getFullYear();
+
+var YEAR_OPTIONS = [];
+for (var y = 2007; y <= CURRENT_YEAR; y++) {
+  YEAR_OPTIONS.push(String(y));
+}
+
+var MONTH_OPTIONS = [
+  '01 - January',
+  '02 - February',
+  '03 - March',
+  '04 - April',
+  '05 - May',
+  '06 - June',
+  '07 - July',
+  '08 - August',
+  '09 - September',
+  '10 - October',
+  '11 - November',
+  '12 - December'
+];
+
+var FILL_WINDOW_OPTIONS = [
+  'Off',
+  '±15 days',
+  '±30 days'
+];
+
+var SENSOR_OPTIONS = [
+  'Sentinel-1',
+  'ALOS PALSAR'
+];
+
+var SENTINEL1_PRODUCTS = [
+  'VV Backscatter',
+  'VH Backscatter',
+  'VV/VH Ratio dB',
+  'Radar RGB Composite'
+];
+
+var ALOS_PRODUCTS = [
+  'HH Backscatter',
+  'HV Backscatter',
+  'HH/HV Ratio dB',
+  'HH/HV Raw Ratio',
+  'Radar RGB Composite'
+];
+
+var ORBIT_OPTIONS = [
+  'BOTH',
+  'ASCENDING',
+  'DESCENDING'
+];
+
+var CHANGE_MODE_OPTIONS = [
+  'Difference',
+  'Percent Change'
+];
+
+var MASK_MODE_OPTIONS = [
+  'High Percentile',
+  'Low Percentile',
+  'Manual Range',
+  'Standard Deviation'
+];
+
+
+// =====================================================
+// MODULE 02 — GLOBAL UI STATE
+// =====================================================
+
+var p1Sensor = 'Sentinel-1';
+var p2Sensor = 'Sentinel-1';
+
+var p1Product = 'VH Backscatter';
+var p2Product = 'VH Backscatter';
+
+var p1Year = String(CURRENT_YEAR - 1);
+var p2Year = String(CURRENT_YEAR - 1);
+
+var p1Month = '08 - August';
+var p2Month = '09 - September';
+
+var p1FillWindow = '±15 days';
+var p2FillWindow = '±15 days';
+
+var p1OrbitPass = 'BOTH';
+var p2OrbitPass = 'BOTH';
+
+var p1Opacity = 1.0;
+var p2Opacity = 0.65;
+
+var changeMode = 'Difference';
+var maskMode = 'High Percentile';
+var maskPercentile = 80;
+var manualMin = 1.5;
+var manualMax = 6.0;
+var stdFactor = 1.0;
+var stdTail = 'Positive (above mean + k SD)';
+
+
+// =====================================================
+// MODULE 03 — GENERAL HELPERS
+// =====================================================
+
+function monthFromLabel(label) {
+  return parseInt(label.substring(0, 2), 10);
+}
+
+function fillDaysFromLabel(label) {
+  if (label === '±15 days') return 15;
+  if (label === '±30 days') return 30;
+  return 0;
+}
+
+function parseNumberOrDefault(value, fallback) {
+  var n = parseFloat(value);
+  if (isNaN(n)) return fallback;
+  return n;
+}
+
+function parseIntOrDefault(value, fallback) {
+  var n = parseInt(value, 10);
+  if (isNaN(n)) return fallback;
+  return n;
+}
+
+function getProductsForSensor(sensorName) {
+  if (sensorName === 'ALOS PALSAR') {
+    return ALOS_PRODUCTS;
+  }
+  return SENTINEL1_PRODUCTS;
+}
+
+function isComparableProduct(productName) {
+  return productName !== 'Radar RGB Composite';
+}
+
+function canCompareProducts() {
+  return p1Sensor === p2Sensor &&
+    p1Product === p2Product &&
+    isComparableProduct(p1Product);
+}
+
+function getAnalysisZone() {
+  if (activeSampleZone) return activeSampleZone;
+  return activeRoi;
+}
+
+function setBasemap() {
+  if (useSatelliteBasemap) {
+    Map.setOptions('SATELLITE');
+  } else {
+    Map.setOptions('ROADMAP');
+  }
+}
+
+
+// =====================================================
+// MODULE 04 — VISUALIZATION CONFIG
+// =====================================================
+
+var RADAR_VIS = {
+  'VV Backscatter': {
+    min: -25,
+    max: 0,
+    palette: ['000000', '3b0f70', '1f77b4', '00ffff', 'ffff00', 'ff9900', 'ff0000']
+  },
+
+  'VH Backscatter': {
+    min: -30,
+    max: -5,
+    palette: ['000000', '3b0f70', '1f77b4', '00ffff', 'ffff00', 'ff9900', 'ff0000']
+  },
+
+  'VV/VH Ratio dB': {
+    min: 0,
+    max: 12,
+    palette: ['0000ff', '00ffff', 'ffff00', 'ff9900', 'ff0000']
+  },
+
+  'HH Backscatter': {
+    min: -25,
+    max: 0,
+    palette: ['000000', '3b0f70', '1f77b4', '00ffff', 'ffff00', 'ff9900', 'ff0000']
+  },
+
+  'HV Backscatter': {
+    min: -30,
+    max: -5,
+    palette: ['000000', '3b0f70', '1f77b4', '00ffff', 'ffff00', 'ff9900', 'ff0000']
+  },
+
+  'HH/HV Ratio dB': {
+    min: 0,
+    max: 12,
+    palette: ['0000ff', '00ffff', 'ffff00', 'ff9900', 'ff0000']
+  },
+
+  'HH/HV Raw Ratio': {
+    min: 1,
+    max: 10,
+    palette: ['0000ff', '00ffff', 'ffff00', 'ff9900', 'ff0000']
+  },
+
+  'Sentinel RGB': {
+    bands: ['VV_dB', 'VH_dB', 'VV_minus_VH_dB'],
+    min: [-25, -30, 0],
+    max: [0, -5, 12]
+  },
+
+  'ALOS RGB': {
+    bands: ['HH_dB', 'HV_dB', 'HH_minus_HV_dB'],
+    min: [-25, -30, 0],
+    max: [0, -5, 12]
+  }
+};
+
+
+// =====================================================
+// MODULE 05 — STABLE MAP LAYERS
+// v0.7.5 SAFE VERSION
+// Uses ee.Image(...) instead of ee.Image.constant(...)
+// =====================================================
+
+var emptyImage = ee.Image(0).updateMask(ee.Image(0));
+
+var layerP1Main = ui.Map.Layer(
+  emptyImage,
+  {},
+  'P1 Layer not built',
+  false
+);
+
+var layerP2Main = ui.Map.Layer(
+  emptyImage,
+  {},
+  'P2 Layer not built',
+  false
+);
+
+var layerChange = ui.Map.Layer(
+  emptyImage,
+  {},
+  'Change Layer not built',
+  false
+);
+
+var layerMask = ui.Map.Layer(
+  emptyImage,
+  {},
+  'Mask Layer not built',
+  false
+);
+
+Map.layers().reset([
+  layerP1Main,
+  layerP2Main,
+  layerChange,
+  layerMask
+]);
+
+layerP1Main.setOpacity(p1Opacity);
+layerP2Main.setOpacity(p2Opacity);
+
+
+// =====================================================
+// MODULE 06 — GEOMETRY STATE HELPERS
+// Safe version: no painted AOI/sampleZone outline layers.
+// =====================================================
+
+function updateAoiLayer() {
+  if (!activeRoi) {
+    return false;
+  }
+
+  return true;
+}
+
+function updateSampleLayer() {
+  if (!activeSampleZone) {
+    return false;
+  }
+
+  return true;
+}
+
+function getAnalysisZone() {
+  if (activeSampleZone) {
+    return activeSampleZone;
+  }
+
+  return activeRoi;
+}
+
+
+// =====================================================
+// MODULE 07 — DRAWING TOOLS WITH TWO NAMED IMPORT LAYERS
+
+//Section 02//
+
+ // v0.7.1 SAFE VERSION
+//
+// Fix:
+// - Prevents recursive onErase/onDraw loop.
+// - Keeps Geometry Imports layers named AOI and sampleZone.
+// - Does not create painted outline image layers.
+// - Does not call setEeObject(makeOutline(...)).
+// - Does not reset map center.
+// =====================================================
+
+var drawingTools = Map.drawingTools();
+
+drawingTools.setShown(true);
+drawingTools.setLinked(false);
+drawingTools.setDrawModes(['rectangle', 'polygon']);
+
+// This flag prevents GEE drawing events from recursively firing
+// while the script is rebuilding the Geometry Imports layers.
+var suppressDrawingEvents = false;
+
+function makeGeometryLayerWithOptionalGeometry(name, color, geometry) {
+  var geoms = [];
+
+  if (geometry) {
+    geoms = [geometry];
+  }
+
+  return ui.Map.GeometryLayer({
+    geometries: geoms,
+    name: name,
+    color: color
+  });
+}
+
+function clearDrawingLayersSafely() {
+  suppressDrawingEvents = true;
+
+  while (drawingTools.layers().length() > 0) {
+    drawingTools.layers().remove(drawingTools.layers().get(0));
+  }
+
+  suppressDrawingEvents = false;
+}
+
+function initializeGeometryImportLayers() {
+  clearDrawingLayersSafely();
+
+  suppressDrawingEvents = true;
+
+  drawingTools.layers().add(
+    makeGeometryLayerWithOptionalGeometry('AOI', 'FF0000', activeRoi)
+  );
+
+  drawingTools.layers().add(
+    makeGeometryLayerWithOptionalGeometry('sampleZone', '00FFFF', activeSampleZone)
+  );
+
+  suppressDrawingEvents = false;
+
+  activeDrawTarget = 'AOI';
+}
+
+function resetGeometryImportLayersPreserveState() {
+  clearDrawingLayersSafely();
+
+  suppressDrawingEvents = true;
+
+  drawingTools.layers().add(
+    makeGeometryLayerWithOptionalGeometry('AOI', 'FF0000', activeRoi)
+  );
+
+  drawingTools.layers().add(
+    makeGeometryLayerWithOptionalGeometry('sampleZone', '00FFFF', activeSampleZone)
+  );
+
+  suppressDrawingEvents = false;
+}
+
+function setActiveDrawTarget(targetName) {
+  activeDrawTarget = targetName;
+
+  if (targetName === 'AOI') {
+    statusLabel.setValue(
+      'Active drawing target: AOI.\n' +
+      'Draw or replace the main image-search boundary.'
+    );
+  }
+
+  if (targetName === 'sampleZone') {
+    statusLabel.setValue(
+      'Active drawing target: sampleZone.\n' +
+      'Draw or replace the site/crop/anomaly extraction boundary.'
+    );
+  }
+}
+
+function captureGeometry(geometry) {
+  if (suppressDrawingEvents) {
+    return;
+  }
+
+  if (!geometry) {
+    return;
+  }
+
+  var geom = ee.Geometry(geometry);
+
+  if (activeDrawTarget === 'AOI') {
+    activeRoi = geom;
+    roiVersion += 1;
+
+    statusLabel.setValue(
+      'AOI captured.\n' +
+      'Geometry Imports should show AOI and sampleZone.\n' +
+      'You may now Build / Refresh or draw sampleZone.'
+    );
+  }
+
+  if (activeDrawTarget === 'sampleZone') {
+    activeSampleZone = geom;
+
+    statusLabel.setValue(
+      'sampleZone captured.\n' +
+      'Geometry Imports should show AOI and sampleZone.\n' +
+      'Part 3 will use sampleZone for mask/stat extraction.'
+    );
+  }
+
+  resetGeometryImportLayersPreserveState();
+  updateModeLabel();
+}
+
+drawingTools.onDraw(function(geometry) {
+  if (suppressDrawingEvents) {
+    return;
+  }
+
+  captureGeometry(geometry);
+});
+
+drawingTools.onEdit(function(geometry) {
+  if (suppressDrawingEvents) {
+    return;
+  }
+
+  captureGeometry(geometry);
+});
+
+drawingTools.onErase(function() {
+  if (suppressDrawingEvents) {
+    return;
+  }
+
+  if (activeDrawTarget === 'AOI') {
+    activeRoi = null;
+    roiVersion += 1;
+
+    statusLabel.setValue(
+      'AOI erased. Draw a new AOI.'
+    );
+  }
+
+  if (activeDrawTarget === 'sampleZone') {
+    activeSampleZone = null;
+
+    statusLabel.setValue(
+      'sampleZone erased. Draw a new sampleZone.'
+    );
+  }
+
+  resetGeometryImportLayersPreserveState();
+  updateModeLabel();
+});
+
+
+// =====================================================
+// MODULE 08 — CONTROL PANEL FOUNDATION
+// =====================================================
+
+var panel = ui.Panel({
+  style: {
+    width: '420px',
+    padding: '10px'
+  }
+});
+
+ui.root.insert(0, panel);
+
+panel.add(ui.Label({
+  value: PROJECT_NAME + ' — Clean Restart v0.7',
+  style: {
+    fontSize: '16px',
+    fontWeight: 'bold',
+    margin: '0 0 6px 0'
+  }
+}));
+
+panel.add(ui.Label({
+  value:
+    'Draw AOI first. Optional: draw sampleZone for site-specific mask/stat extraction.\n' +
+    'AOI controls the image search boundary. sampleZone controls extraction/masking in Part 3.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+var statusLabel = ui.Label({
+  value: 'Status: draw AOI, then Build / Refresh Radar Scenes.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    whiteSpace: 'pre-wrap',
+    margin: '8px 0'
+  }
+});
+
+panel.add(statusLabel);
+
+var modeLabel = ui.Label({
+  value: 'Mode: waiting for AOI.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    whiteSpace: 'pre-wrap',
+    margin: '8px 0'
+  }
+});
+
+panel.add(modeLabel);
+
+
+// =====================================================
+// MODULE 09 — UI STATE HELPERS
+// =====================================================
+
+function updateModeLabel() {
+  if (!activeRoi) {
+    modeLabel.setValue('Mode: waiting for AOI.');
+    return;
+  }
+
+  if (canCompareProducts()) {
+    modeLabel.setValue(
+      'Mode: comparable. P1 and P2 use the same radar product. Change/mask tools will be available in Part 3.'
+    );
+  } else {
+    modeLabel.setValue(
+      'Mode: independent overlay. Change/mask tools require same sensor + same comparable product.'
+    );
+  }
+}
+
+function markNeedsBuild() {
+  statusLabel.setValue(
+    'Settings changed. Click "Build / Refresh Radar Scenes" when ready.'
+  );
+  updateModeLabel();
+}
+
+function updateProductSelectForSensor(sensorValue, productSelect, periodName) {
+  var products = getProductsForSensor(sensorValue);
+
+  productSelect.items().reset(products);
+  productSelect.setValue(products[0], false);
+
+  if (periodName === 'P1') {
+    p1Product = products[0];
+  }
+
+  if (periodName === 'P2') {
+    p2Product = products[0];
+  }
+
+  markNeedsBuild();
+}
+
+function clearAnalysisLayers() {
+  layerP1Main.setEeObject(emptyImage);
+  layerP1Main.setName('P1 Layer not built');
+  layerP1Main.setShown(false);
+
+  layerP2Main.setEeObject(emptyImage);
+  layerP2Main.setName('P2 Layer not built');
+  layerP2Main.setShown(false);
+
+  layerChange.setEeObject(emptyImage);
+  layerChange.setName('Change Layer not built');
+  layerChange.setShown(false);
+
+  layerMask.setEeObject(emptyImage);
+  layerMask.setName('Mask Layer not built');
+  layerMask.setShown(false);
+}
+
+function readControlValues() {
+  p1Sensor = p1SensorSelect.getValue();
+  p2Sensor = p2SensorSelect.getValue();
+
+  p1Product = p1ProductSelect.getValue();
+  p2Product = p2ProductSelect.getValue();
+
+  p1Year = p1YearSelect.getValue();
+  p2Year = p2YearSelect.getValue();
+
+  p1Month = p1MonthSelect.getValue();
+  p2Month = p2MonthSelect.getValue();
+
+  p1FillWindow = p1FillSelect.getValue();
+  p2FillWindow = p2FillSelect.getValue();
+
+  p1OrbitPass = p1OrbitSelect.getValue();
+  p2OrbitPass = p2OrbitSelect.getValue();
+
+  useSatelliteBasemap = basemapCheckbox.getValue();
+  applySpeckleSmoothing = speckleCheckbox.getValue();
+
+  changeMode = changeModeSelect.getValue();
+  maskMode = maskModeSelect.getValue();
+
+  maskPercentile = Math.max(1, Math.min(99, parseNumberOrDefault(maskPercentileBox.getValue(), 80)));
+  manualMin = parseNumberOrDefault(manualMinBox.getValue(), 1.5);
+  manualMax = parseNumberOrDefault(manualMaxBox.getValue(), 6.0);
+  
+  stdFactor = Math.max(
+    0.1,
+    Math.min(
+      5,
+      parseNumberOrDefault(stdFactorBox.getValue(), 1.0)
+    )
+  );
+
+  stdTail = stdTailSelect.getValue();
+}
+
+
+// =====================================================
+
+//Section 03//
+
+ // =====================================================
+// MODULE 10 — RADAR DATE HELPERS
+// =====================================================
+
+function getDateWindowFromControls(yearString, monthLabel, fillWindowLabel) {
+  var year = parseIntOrDefault(yearString, CURRENT_YEAR);
+  var month = monthFromLabel(monthLabel);
+  var fillDays = fillDaysFromLabel(fillWindowLabel);
+
+  var monthStart = ee.Date.fromYMD(year, month, 1);
+  var monthEnd = monthStart.advance(1, 'month');
+
+  return {
+    start: monthStart.advance(-fillDays, 'day'),
+    end: monthEnd.advance(fillDays, 'day'),
+    monthStart: monthStart,
+    monthEnd: monthEnd,
+    fillDays: fillDays
+  };
+}
+
+
+// =====================================================
+// MODULE 11 — RADAR ENGINES
+// v0.8.0 ALOS HOMOGENEOUS COLLECTION FIX
+//
+// Fix:
+// - ALOS OLD and EPOCH collections have different extra bands.
+// - OLD:   HH, HV, angle, date, qa
+// - EPOCH: HH, HV, angle, epoch, qa
+// - We force both to only HH/HV before merge.
+// =====================================================
+
+function buildSentinel1Stack(yearString, monthLabel, fillWindowLabel, orbitPass, roi) {
+  var dateWindow = getDateWindowFromControls(
+    yearString,
+    monthLabel,
+    fillWindowLabel
+  );
+
+  var collection = ee.ImageCollection(SENTINEL1_GRD)
+    .filterBounds(roi)
+    .filterDate(dateWindow.start, dateWindow.end)
+    .filter(ee.Filter.eq('instrumentMode', 'IW'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VV'))
+    .filter(ee.Filter.listContains('transmitterReceiverPolarisation', 'VH'))
+    .select(['VV', 'VH']);
+
+  if (orbitPass !== 'BOTH') {
+    collection = collection.filter(
+      ee.Filter.eq('orbitProperties_pass', orbitPass)
+    );
+  }
+
+  var count = collection.size();
+
+  var emptyS1 = ee.Image([0, 0])
+    .rename(['VV', 'VH'])
+    .toFloat()
+    .updateMask(ee.Image(0))
+    .clip(roi);
+
+  var baseComposite = ee.Image(
+    ee.Algorithms.If(
+      count.gt(0),
+      collection.median().clip(roi),
+      emptyS1
+    )
+  );
+
+  if (applySpeckleSmoothing) {
+    baseComposite = baseComposite.focal_median({
+      radius: 30,
+      units: 'meters'
+    });
+  }
+
+  var vv = baseComposite.select('VV').rename('VV_dB');
+  var vh = baseComposite.select('VH').rename('VH_dB');
+  var vvMinusVh = vv.subtract(vh).rename('VV_minus_VH_dB');
+
+  var stack = ee.Image.cat([
+    vv,
+    vh,
+    vvMinusVh
+  ]).toFloat().clip(roi);
+
+  return {
+    sensor: 'Sentinel-1',
+    image: stack,
+    count: count,
+    year: yearString,
+    monthLabel: monthLabel,
+    fillWindow: fillWindowLabel,
+    orbitPass: orbitPass,
+    scale: EXPORT_SCALE_SENTINEL1
+  };
+}
+
+
+function toAlosDb(dnImage) {
+  return dnImage.pow(2).log10().multiply(10).subtract(83);
+}
+
+
+function getMergedAlosSarHHHVCollection() {
+  var oldAlosSarLocal = ee.ImageCollection(ALOS_SAR_OLD)
+    .select(['HH', 'HV']);
+
+  var epochAlosSarLocal = ee.ImageCollection(ALOS_SAR_EPOCH)
+    .select(['HH', 'HV']);
+
+  return oldAlosSarLocal.merge(epochAlosSarLocal);
+}
+
+
+function buildAlosStack(yearString, roi) {
+  var year = parseIntOrDefault(yearString, 2020);
+
+  var start = ee.Date.fromYMD(year, 1, 1);
+  var end = ee.Date.fromYMD(year + 1, 1, 1);
+
+  var collection = getMergedAlosSarHHHVCollection()
+    .filterDate(start, end)
+    .filterBounds(roi);
+
+  var count = collection.size();
+
+  var emptyRaw = ee.Image([0, 0])
+    .rename(['HH', 'HV'])
+    .toFloat()
+    .updateMask(ee.Image(0))
+    .clip(roi);
+
+  var raw = ee.Image(
+    ee.Algorithms.If(
+      count.gt(0),
+      collection.mosaic().clip(roi),
+      emptyRaw
+    )
+  );
+
+  var hhRaw = raw.select('HH').rename('HH_raw');
+  var hvRaw = raw.select('HV').rename('HV_raw');
+
+  var hhDb = toAlosDb(hhRaw).rename('HH_dB');
+  var hvDb = toAlosDb(hvRaw).rename('HV_dB');
+
+  var hhMinusHv = hhDb.subtract(hvDb).rename('HH_minus_HV_dB');
+
+  var hvSafe = hvRaw.max(0.0001);
+  // ALOS DN is proportional to radar amplitude, not radar power.
+  // Power ratio = (HH_DN / HV_DN)^2 = 10 ^ ((HH_dB - HV_dB) / 10).
+  var hhDivHv = hhRaw.divide(hvSafe).pow(2).rename('HH_div_HV_linear');
+
+  var stack = ee.Image.cat([
+    hhRaw,
+    hvRaw,
+    hhDb,
+    hvDb,
+    hhMinusHv,
+    hhDivHv
+  ]).toFloat().clip(roi);
+
+  return {
+    sensor: 'ALOS PALSAR',
+    image: stack,
+    count: count,
+    year: yearString,
+    monthLabel: 'Annual mosaic',
+    fillWindow: 'Annual mosaic',
+    orbitPass: 'N/A',
+    scale: EXPORT_SCALE_ALOS
+  };
+}
+
+
+function buildRadarScene(sensorName, yearString, monthLabel, fillWindowLabel, orbitPass, roi) {
+  if (sensorName === 'Sentinel-1') {
+    return buildSentinel1Stack(
+      yearString,
+      monthLabel,
+      fillWindowLabel,
+      orbitPass,
+      roi
+    );
+  }
+
+  if (sensorName === 'ALOS PALSAR') {
+    return buildAlosStack(
+      yearString,
+      roi
+    );
+  }
+
+  return {
+    sensor: sensorName,
+    image: emptyImage,
+    count: ee.Number(0),
+    year: yearString,
+    monthLabel: monthLabel,
+    fillWindow: fillWindowLabel,
+    orbitPass: orbitPass,
+    scale: 30
+  };
+}
+
+
+// =====================================================
+// MODULE 12 — RADAR PRODUCT VIEW BUILDER
+// =====================================================
+
+function getRadarView(sceneObj, productName) {
+  var scene = sceneObj.image;
+
+  if (productName === 'VV Backscatter') {
+    return {
+      image: scene.select('VV_dB').rename('product'),
+      vis: RADAR_VIS['VV Backscatter']
+    };
+  }
+
+  if (productName === 'VH Backscatter') {
+    return {
+      image: scene.select('VH_dB').rename('product'),
+      vis: RADAR_VIS['VH Backscatter']
+    };
+  }
+
+  if (productName === 'VV/VH Ratio dB') {
+    return {
+      image: scene.select('VV_minus_VH_dB').rename('product'),
+      vis: RADAR_VIS['VV/VH Ratio dB']
+    };
+  }
+
+  if (productName === 'HH Backscatter') {
+    return {
+      image: scene.select('HH_dB').rename('product'),
+      vis: RADAR_VIS['HH Backscatter']
+    };
+  }
+
+  if (productName === 'HV Backscatter') {
+    return {
+      image: scene.select('HV_dB').rename('product'),
+      vis: RADAR_VIS['HV Backscatter']
+    };
+  }
+
+  if (productName === 'HH/HV Ratio dB') {
+    return {
+      image: scene.select('HH_minus_HV_dB').rename('product'),
+      vis: RADAR_VIS['HH/HV Ratio dB']
+    };
+  }
+
+  if (productName === 'HH/HV Raw Ratio') {
+    return {
+      image: scene.select('HH_div_HV_linear').rename('product'),
+      vis: RADAR_VIS['HH/HV Raw Ratio']
+    };
+  }
+
+  if (productName === 'Radar RGB Composite') {
+    if (sceneObj.sensor === 'Sentinel-1') {
+      return {
+        image: scene.select(['VV_dB', 'VH_dB', 'VV_minus_VH_dB']),
+        vis: RADAR_VIS['Sentinel RGB']
+      };
+    }
+
+    if (sceneObj.sensor === 'ALOS PALSAR') {
+      return {
+        image: scene.select(['HH_dB', 'HV_dB', 'HH_minus_HV_dB']),
+        vis: RADAR_VIS['ALOS RGB']
+      };
+    }
+  }
+
+  return {
+    image: emptyImage,
+    vis: {}
+  };
+}
+
+function updateRadarLayer(periodName, sceneObj, productName, layerObj, opacityValue) {
+  var view = getRadarView(sceneObj, productName);
+
+  layerObj.setEeObject(view.image);
+  layerObj.setVisParams(view.vis);
+
+  layerObj.setName(
+    periodName + ' ' +
+    productName + ' | ' +
+    sceneObj.sensor + ' | ' +
+    sceneObj.year + ' | ' +
+    sceneObj.monthLabel
+  );
+
+  layerObj.setOpacity(opacityValue);
+  layerObj.setShown(true);
+}
+
+//Section 04//
+
+// =====================================================
+// MODULE 13 — BUILD FUNCTION
+// =====================================================
+
+// REVISION A — prevent comparisons/exports from stale P1/P2 imagery.
+var builtSelectionSignature = null;
+function getSelectionSignature() {
+  // No map/geometry recenter and no asynchronous getInfo.
+  return [p1Sensor, p1Product, p1Year, p1Month, p1FillWindow, p1OrbitPass,
+          p2Sensor, p2Product, p2Year, p2Month, p2FillWindow, p2OrbitPass,
+          String(applySpeckleSmoothing), String(roiVersion)].join('|');
+}
+function requireFreshScenesForAnalysis() {
+  if (!p1Scene || !p2Scene || builtSelectionSignature !== getSelectionSignature()) {
+    statusLabel.setValue('P1/P2 settings changed or scenes not built. Click Build / Refresh Radar Scenes first.');
+    return false;
+  }
+  return true;
+}
+
+function buildSelectedScenes() {
+  readControlValues();
+  setBasemap();
+  updateAoiLayer();
+  updateSampleLayer();
+  updateModeLabel();
+
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'Draw AOI before building scenes.\n' +
+      'Expected Geometry Imports layers: AOI and sampleZone.'
+    );
+    return;
+  }
+
+  clearAnalysisLayers();
+
+  statusLabel.setValue('Building P1 and P2 radar scenes...');
+
+  p1Scene = buildRadarScene(
+    p1Sensor,
+    p1Year,
+    p1Month,
+    p1FillWindow,
+    p1OrbitPass,
+    activeRoi
+  );
+
+  p2Scene = buildRadarScene(
+    p2Sensor,
+    p2Year,
+    p2Month,
+    p2FillWindow,
+    p2OrbitPass,
+    activeRoi
+  );
+
+  builtSelectionSignature = getSelectionSignature();
+
+  updateRadarLayer(
+    'P1',
+    p1Scene,
+    p1Product,
+    layerP1Main,
+    p1Opacity
+  );
+
+  updateRadarLayer(
+    'P2',
+    p2Scene,
+    p2Product,
+    layerP2Main,
+    p2Opacity
+  );
+
+  p1Info.setValue(
+    'P1 built:\n' +
+    p1Sensor + '\n' +
+    p1Product + '\n' +
+    p1Year + ' | ' + p1Month + '\n' +
+    'Window: ' + p1FillWindow + '\n' +
+    'Orbit: ' + p1OrbitPass
+  );
+
+  p2Info.setValue(
+    'P2 built:\n' +
+    p2Sensor + '\n' +
+    p2Product + '\n' +
+    p2Year + ' | ' + p2Month + '\n' +
+    'Window: ' + p2FillWindow + '\n' +
+    'Orbit: ' + p2OrbitPass
+  );
+
+  var diagnostics = ee.Dictionary({
+    p1_image_count: p1Scene.count,
+    p2_image_count: p2Scene.count
+  });
+
+  diagnostics.evaluate(function(result) {
+    if (!result) {
+      statusLabel.setValue(
+        'Radar scenes attempted, but diagnostics did not return. Check AOI and selected periods.'
+      );
+      return;
+    }
+
+    var p1Count = Number(result.p1_image_count || 0);
+    var p2Count = Number(result.p2_image_count || 0);
+
+    var sampleMessage = activeSampleZone
+      ? 'sampleZone detected. Part 3 will use sampleZone for mask/stat extraction.'
+      : 'No sampleZone drawn. Part 3 will use AOI for mask/stat extraction.';
+
+    var message =
+      'Radar scenes built.\n\n' +
+      'P1 image count: ' + p1Count + '\n' +
+      'P2 image count: ' + p2Count + '\n\n' +
+      sampleMessage + '\n';
+
+    if (p1Sensor === 'ALOS PALSAR' || p2Sensor === 'ALOS PALSAR') {
+      message +=
+        '\nALOS note: ALOS uses annual mosaics. Month, search window, and orbit pass do not apply to ALOS.';
+    }
+
+    if (p1Count === 0 || p2Count === 0) {
+      message +=
+        '\n\nWarning: one period returned zero images. Try a wider window, different month/year, or different sensor.';
+    }
+
+    if (canCompareProducts()) {
+      message +=
+        '\n\nComparable mode is ready. Part 3 will add change/mask layers.';
+    } else {
+      message +=
+        '\n\nIndependent overlay mode. Change/mask requires same sensor and same comparable product.';
+    }
+
+    statusLabel.setValue(message);
+  });
+
+  // No Map.centerObject() here.
+  // This preserves the user’s current map view.
+}
+
+
+// =====================================================
+// MODULE 14 — PRIMARY BUTTONS
+// =====================================================
+
+var buildBtn = ui.Button({
+  label: 'Build / Refresh Radar Scenes',
+  onClick: buildSelectedScenes,
+  style: {
+    stretch: 'horizontal',
+    fontWeight: 'bold',
+    margin: '12px 0 6px 0'
+  }
+});
+
+panel.add(buildBtn);
+
+var clearAllBtn = ui.Button({
+  label: 'Clear AOI + sampleZone + Layers',
+  onClick: function() {
+    activeRoi = null;
+    roiVersion += 1;
+    activeSampleZone = null;
+
+    resetGeometryImportLayersPreserveState();
+    updateAoiLayer();
+    updateSampleLayer();
+    clearAnalysisLayers();
+
+    p1Scene = null;
+    p2Scene = null;
+    builtSelectionSignature = null;
+
+    statusLabel.setValue(
+      'AOI, sampleZone, and analysis layers cleared. Current map view preserved.'
+    );
+
+    p1Info.setValue('P1 not built yet.');
+    p2Info.setValue('P2 not built yet.');
+    updateModeLabel();
+  },
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+panel.add(clearAllBtn);
+
+
+// =====================================================
+// MODULE 15 — DRAWING CONTROLS
+// v0.7.1 SAFE VERSION
+// =====================================================
+
+panel.add(ui.Label({
+  value: 'Drawing Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+var drawAoiBtn = ui.Button({
+  label: 'Set Drawing Target: AOI',
+  onClick: function() {
+    setActiveDrawTarget('AOI');
+  },
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+var drawSampleBtn = ui.Button({
+  label: 'Set Drawing Target: sampleZone',
+  onClick: function() {
+    setActiveDrawTarget('sampleZone');
+  },
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+var clearAoiBtn = ui.Button({
+  label: 'Clear AOI',
+  onClick: function() {
+    activeRoi = null;
+    roiVersion += 1;
+    resetGeometryImportLayersPreserveState();
+    updateAoiLayer();
+    updateModeLabel();
+
+    statusLabel.setValue(
+      'AOI cleared. Current map view preserved.'
+    );
+  },
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+var clearSampleBtn = ui.Button({
+  label: 'Clear sampleZone',
+  onClick: function() {
+    activeSampleZone = null;
+    resetGeometryImportLayersPreserveState();
+    updateSampleLayer();
+    updateModeLabel();
+
+    statusLabel.setValue(
+      'sampleZone cleared. Current map view preserved.'
+    );
+  },
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+panel.add(drawAoiBtn);
+panel.add(drawSampleBtn);
+panel.add(clearAoiBtn);
+panel.add(clearSampleBtn);
+
+panel.add(ui.Label({
+  value:
+    'AOI = image search boundary.\n' +
+    'sampleZone = optional site/crop/anomaly extraction boundary.\n' +
+    'Expected Geometry Imports layers: AOI and sampleZone.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap',
+    margin: '6px 0'
+  }
+}));
+
+
+// =====================================================
+// MODULE 16 — MAP CONTROLS + ADVANCED TOGGLE
+// =====================================================
+
+panel.add(ui.Label({
+  value: 'Map Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+var basemapCheckbox = ui.Checkbox({
+  label: 'Use satellite basemap',
+  value: useSatelliteBasemap,
+  onChange: function(v) {
+    useSatelliteBasemap = v;
+    setBasemap();
+  }
+});
+
+panel.add(basemapCheckbox);
+
+var advancedToolsShown = false;
+
+var advancedToggleBtn = ui.Button({
+  label: 'Show Advanced Tools',
+  style: {
+    stretch: 'horizontal'
+  },
+  onClick: function() {
+    advancedToolsShown = !advancedToolsShown;
+    advancedPanel.style().set('shown', advancedToolsShown);
+
+    advancedToggleBtn.setLabel(
+      advancedToolsShown ? 'Hide Advanced Tools' : 'Show Advanced Tools'
+    );
+  }
+});
+
+panel.add(advancedToggleBtn);
+
+var advancedPanel = ui.Panel({
+  style: {
+    shown: false,
+    padding: '6px 0 0 0'
+  }
+});
+
+panel.add(advancedPanel);
+
+
+
+//Section 05//
+
+ // =====================================================
+// MODULE 17 — P1 CONTROLS
+// =====================================================
+
+panel.add(ui.Label({
+  value: 'Period 1 Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+panel.add(ui.Label('P1 Sensor'));
+
+var p1SensorSelect = ui.Select({
+  items: SENSOR_OPTIONS,
+  value: p1Sensor,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p1Sensor = v;
+    updateProductSelectForSensor(v, p1ProductSelect, 'P1');
+  }
+});
+
+panel.add(p1SensorSelect);
+
+panel.add(ui.Label('P1 Product'));
+
+var p1ProductSelect = ui.Select({
+  items: getProductsForSensor(p1Sensor),
+  value: p1Product,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p1Product = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p1ProductSelect);
+
+panel.add(ui.Label('P1 Year'));
+
+var p1YearSelect = ui.Select({
+  items: YEAR_OPTIONS,
+  value: p1Year,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p1Year = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p1YearSelect);
+
+panel.add(ui.Label('P1 Month'));
+
+var p1MonthSelect = ui.Select({
+  items: MONTH_OPTIONS,
+  value: p1Month,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p1Month = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p1MonthSelect);
+
+panel.add(ui.Label('P1 Search Window'));
+
+var p1FillSelect = ui.Select({
+  items: FILL_WINDOW_OPTIONS,
+  value: p1FillWindow,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p1FillWindow = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p1FillSelect);
+
+panel.add(ui.Label('P1 Opacity'));
+
+var p1OpacitySlider = ui.Slider({
+  min: 0,
+  max: 1,
+  value: p1Opacity,
+  step: 0.05,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p1Opacity = v;
+    layerP1Main.setOpacity(v);
+  }
+});
+
+panel.add(p1OpacitySlider);
+
+var p1Info = ui.Label({
+  value: 'P1 not built yet.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    whiteSpace: 'pre-wrap'
+  }
+});
+
+panel.add(p1Info);
+
+
+// =====================================================
+// MODULE 18 — P2 CONTROLS
+// =====================================================
+
+panel.add(ui.Label({
+  value: 'Period 2 Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+panel.add(ui.Label('P2 Sensor'));
+
+var p2SensorSelect = ui.Select({
+  items: SENSOR_OPTIONS,
+  value: p2Sensor,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p2Sensor = v;
+    updateProductSelectForSensor(v, p2ProductSelect, 'P2');
+  }
+});
+
+panel.add(p2SensorSelect);
+
+panel.add(ui.Label('P2 Product'));
+
+var p2ProductSelect = ui.Select({
+  items: getProductsForSensor(p2Sensor),
+  value: p2Product,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p2Product = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p2ProductSelect);
+
+panel.add(ui.Label('P2 Year'));
+
+var p2YearSelect = ui.Select({
+  items: YEAR_OPTIONS,
+  value: p2Year,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p2Year = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p2YearSelect);
+
+panel.add(ui.Label('P2 Month'));
+
+var p2MonthSelect = ui.Select({
+  items: MONTH_OPTIONS,
+  value: p2Month,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p2Month = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p2MonthSelect);
+
+panel.add(ui.Label('P2 Search Window'));
+
+var p2FillSelect = ui.Select({
+  items: FILL_WINDOW_OPTIONS,
+  value: p2FillWindow,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p2FillWindow = v;
+    markNeedsBuild();
+  }
+});
+
+panel.add(p2FillSelect);
+
+panel.add(ui.Label('P2 Opacity'));
+
+var p2OpacitySlider = ui.Slider({
+  min: 0,
+  max: 1,
+  value: p2Opacity,
+  step: 0.05,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p2Opacity = v;
+    layerP2Main.setOpacity(v);
+  }
+});
+
+panel.add(p2OpacitySlider);
+
+var p2Info = ui.Label({
+  value: 'P2 not built yet.',
+  style: {
+    fontSize: '11px',
+    color: '#333',
+    whiteSpace: 'pre-wrap'
+  }
+});
+
+panel.add(p2Info);
+
+
+// =====================================================
+// MODULE 19 — ADVANCED CONTROLS
+// v0.8.2 FULL MODULE REPLACEMENT
+//
+// Purpose:
+// - Preserve existing Sentinel-1 orbit controls.
+// - Preserve existing speckle smoothing control.
+// - Rebuild Change / Mask controls as a local workflow block.
+// - Add Threshold Guide dropdown next to the values being tuned.
+// - Add Build Change / Mask + Stats button directly under the mask values.
+// =====================================================
+
+advancedPanel.add(ui.Label({
+  value: 'Sentinel-1 Orbit Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '8px 0 4px 0'
+  }
+}));
+
+advancedPanel.add(ui.Label({
+  value:
+    'Orbit controls apply to Sentinel-1 only.\n' +
+    'ALOS PALSAR uses annual mosaics, so month/search window/orbit are ignored for ALOS.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+advancedPanel.add(ui.Label('P1 Orbit Pass'));
+
+var p1OrbitSelect = ui.Select({
+  items: ORBIT_OPTIONS,
+  value: p1OrbitPass,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p1OrbitPass = v;
+    markNeedsBuild();
+  }
+});
+
+advancedPanel.add(p1OrbitSelect);
+
+advancedPanel.add(ui.Label('P2 Orbit Pass'));
+
+var p2OrbitSelect = ui.Select({
+  items: ORBIT_OPTIONS,
+  value: p2OrbitPass,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    p2OrbitPass = v;
+    markNeedsBuild();
+  }
+});
+
+advancedPanel.add(p2OrbitSelect);
+
+var speckleCheckbox = ui.Checkbox({
+  label: 'Apply Sentinel-1 speckle smoothing',
+  value: applySpeckleSmoothing,
+  onChange: function(v) {
+    applySpeckleSmoothing = v;
+    markNeedsBuild();
+  }
+});
+
+advancedPanel.add(speckleCheckbox);
+
+
+
+//Section 06//
+
+// -----------------------------------------------------
+// MODULE 19-A — CHANGE / MASK CONTROL UX REBUILD
+// -----------------------------------------------------
+
+advancedPanel.add(ui.Label({
+  value: 'Change / Mask Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+advancedPanel.add(ui.Label({
+  value:
+    'Use this block as the local change/mask workflow. Adjust values here, then run the local Build Change / Mask + Stats button below.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+advancedPanel.add(ui.Label('Change Mode'));
+
+var changeModeSelect = ui.Select({
+  items: CHANGE_MODE_OPTIONS,
+  value: changeMode,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    changeMode = v;
+    markNeedsBuild();
+  }
+});
+
+advancedPanel.add(changeModeSelect);
+
+advancedPanel.add(ui.Label('Mask Mode'));
+
+var maskModeSelect = ui.Select({
+  items: MASK_MODE_OPTIONS,
+  value: maskMode,
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    maskMode = v;
+    markNeedsBuild();
+  }
+});
+
+advancedPanel.add(maskModeSelect);
+
+advancedPanel.add(ui.Label('Mask Percentile'));
+
+var maskPercentileBox = ui.Textbox({
+  value: String(maskPercentile),
+  placeholder: 'Example: 80, 90, 95',
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: markNeedsBuild
+});
+
+advancedPanel.add(maskPercentileBox);
+
+advancedPanel.add(ui.Label('Manual Range Min'));
+
+var manualMinBox = ui.Textbox({
+  value: String(manualMin),
+  placeholder: 'Example: 0.5',
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: markNeedsBuild
+});
+
+advancedPanel.add(manualMinBox);
+
+advancedPanel.add(ui.Label('Manual Range Max'));
+
+var manualMaxBox = ui.Textbox({
+  value: String(manualMax),
+  placeholder: 'Example: 6',
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: markNeedsBuild
+});
+
+advancedPanel.add(manualMaxBox);
+
+// REV B — SD mask controls (within existing Advanced workspace).
+advancedPanel.add(ui.Label('StdDev factor (k)'));
+var stdFactorBox = ui.Textbox({value: '1.0', placeholder: '0.5, 1, 1.5, 2 or 3',
+  style: {stretch: 'horizontal'}, onChange: markNeedsBuild});
+advancedPanel.add(stdFactorBox);
+advancedPanel.add(ui.Label('StdDev selection'));
+var stdTailSelect = ui.Select({
+  items: ['Positive (above mean + k SD)', 'Negative (below mean - k SD)',
+          'Outside ±k SD', 'Inside ±k SD'],
+  value: stdTail, style: {stretch: 'horizontal'}, onChange: markNeedsBuild
+});
+advancedPanel.add(stdTailSelect);
+advancedPanel.add(ui.Label('Standard Deviation mode compares values to the zone mean, not necessarily to zero. k=1 selects one standard deviation from the zone mean.',
+  {fontSize: '11px', color: '#555'}));
+
+advancedPanel.add(ui.Label('Threshold Guide / Manual Tuning'));
+
+var thresholdGuideSelect = ui.Select({
+  items: [
+    'None',
+    'Show Change Distribution',
+    'Suggest Manual Ranges',
+    'Explain Positive Change',
+    'Explain Negative Change',
+    'Explain Stable / No Change'
+  ],
+  value: 'None',
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(value) {
+    if (value !== 'None') {
+      showThresholdGuideForCurrentChange(value);
+    }
+  }
+});
+
+advancedPanel.add(thresholdGuideSelect);
+
+var buildChangeMaskStatsBtn = ui.Button({
+  label: 'Build Change / Mask + Stats',
+  onClick: buildChangeMaskLayerWithDistribution,
+  style: {
+    stretch: 'horizontal',
+    fontWeight: 'bold',
+    margin: '6px 0 6px 0'
+  }
+});
+
+advancedPanel.add(buildChangeMaskStatsBtn);
+
+advancedPanel.add(ui.Label({
+  value:
+    'Manual Range uses exact change values. Use the Threshold Guide first to see Min / Max / percentiles before tuning.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap',
+    margin: '4px 0 8px 0'
+  }
+}));
+
+// =====================================================
+// MODULE 20 — PART 4A DIAGNOSTIC-ENHANCED CHANGE + sampleZone MASK ENGINE
+// v0.7.6
+//
+// Purpose:
+// - Preserve original sampleZone intent.
+// - Build P2 - P1 change image when P1/P2 are comparable.
+// - Use sampleZone as the local threshold/stat extraction polygon.
+// - If sampleZone is missing, fall back to AOI.
+// - Calculate high percentile, low percentile, or manual range mask.
+// - Clip final mask to sampleZone/AOI.
+// - Report readable diagnostics:
+//   AOI/sampleZone overlap
+//   valid change pixels
+//   threshold value
+//   zone area
+//   masked area
+//   masked percent
+//   masked pixel count
+//   product/mode/date context
+//
+// This module replaces the older Part 3 placeholder/change-mask module.
+// =====================================================
+
+
+// -----------------------------------------------------
+// PART 4A-01 — CHANGE / MASK VISUALIZATION
+// -----------------------------------------------------
+
+var CHANGE_VIS = {
+  min: -5,
+  max: 5,
+  palette: ['0000ff', '00ffff', 'ffffff', 'ffff00', 'ff9900', 'ff0000']
+};
+
+var PERCENT_CHANGE_VIS = {
+  min: -100,
+  max: 100,
+  palette: ['0000ff', '00ffff', 'ffffff', 'ffff00', 'ff9900', 'ff0000']
+};
+
+var MASK_VIS = {
+  min: 1,
+  max: 1,
+  palette: ['00ff00']
+};
+
+
+// -----------------------------------------------------
+// PART 4A-02 — DIAGNOSTIC TEXT HELPERS
+// -----------------------------------------------------
+
+function formatNumberClient(value, decimals) {
+  var n = Number(value || 0);
+  return n.toFixed(decimals);
+}
+
+function getZoneNameClient() {
+  if (activeSampleZone) {
+    return 'sampleZone';
+  }
+
+  return 'AOI';
+}
+
+function getSceneSummaryText() {
+  return (
+    'P1: ' + p1Sensor + ' | ' + p1Product + ' | ' + p1Year + ' | ' + p1Month + ' | ' + p1FillWindow + '\n' +
+    'P2: ' + p2Sensor + ' | ' + p2Product + ' | ' + p2Year + ' | ' + p2Month + ' | ' + p2FillWindow
+  );
+}
+
+
+// -----------------------------------------------------
+// PART 4A-03 — PRODUCT IMAGE ACCESSOR
+// Converts P1/P2 scene objects to single-band product images.
+// -----------------------------------------------------
+
+function getComparableProductImage(sceneObj, productName) {
+  var view = getRadarView(sceneObj, productName);
+  return view.image.rename('product').toFloat();
+}
+
+
+// -----------------------------------------------------
+// PART 4A-04 — CHANGE IMAGE BUILDER
+// -----------------------------------------------------
+
+function buildChangeImageFromScenes(sceneOne, sceneTwo, productName, selectedChangeMode) {
+  var p1 = getComparableProductImage(sceneOne, productName);
+  var p2 = getComparableProductImage(sceneTwo, productName);
+  if (selectedChangeMode === 'Percent Change') {
+    // Power-domain percentage change. Backscatter products are stored as dB.
+    // The ALOS raw ratio is a positive, dimensionless POWER ratio in Revision A.
+    var rawRatio = productName === 'HH/HV Raw Ratio';
+    var linear1 = rawRatio ? p1 : ee.Image(10).pow(p1.divide(10));
+    var linear2 = rawRatio ? p2 : ee.Image(10).pow(p2.divide(10));
+    var valid = linear1.gt(1e-10);
+    return linear2.subtract(linear1)
+      .divide(linear1.max(1e-10)).multiply(100)
+      .updateMask(valid).rename('change');
+  }
+  // Difference of dB backscatter = dB; difference of ratios = ratio units.
+  return p2.subtract(p1).rename('change');
+}
+
+
+// -----------------------------------------------------
+// PART 4A-05 — VALID PIXEL / THRESHOLD HELPERS
+// v0.7.7 SAFE PERCENTILE EXTRACTION
+//
+// Fix:
+// - Does not rely on the exact percentile dictionary key.
+// - Earth Engine sometimes returns keys like change_p80,
+//   change_p80_0, or similar depending on reducer formatting.
+// - This version safely pulls the first returned percentile value
+//   when valid pixels exist.
+// -----------------------------------------------------
+
+function getValidPixelCount(image, bandName, geometry, scale) {
+  var countDict = image.select(bandName).reduceRegion({
+    reducer: ee.Reducer.count(),
+    geometry: geometry,
+    scale: scale,
+    maxPixels: 1e13,
+    bestEffort: true,
+    tileScale: 4
+  });
+
+  return ee.Number(
+    ee.Algorithms.If(
+      countDict.contains(bandName),
+      countDict.get(bandName),
+      0
+    )
+  );
+}
+
+function getPercentileThresholdFromZone(image, bandName, geometry, percentile, scale, fallbackValue) {
+  var validCount = getValidPixelCount(
+    image,
+    bandName,
+    geometry,
+    scale
+  );
+
+  var pctDict = ee.Dictionary(
+    image.select(bandName).reduceRegion({
+      reducer: ee.Reducer.percentile([percentile]),
+      geometry: geometry,
+      scale: scale,
+      maxPixels: 1e13,
+      bestEffort: true,
+      tileScale: 4
+    })
+  );
+
+  var dictSize = pctDict.size();
+
+  var threshold = ee.Number(
+    ee.Algorithms.If(
+      validCount.gt(0),
+      ee.Algorithms.If(
+        dictSize.gt(0),
+        pctDict.values().get(0),
+        fallbackValue
+      ),
+      fallbackValue
+    )
+  );
+
+  return {
+    validCount: validCount,
+    threshold: threshold
+  };
+}
+
+//Section 07//
+
+// -----------------------------------------------------
+// PART 4A-06 — ZONE / OVERLAP HELPERS
+// sampleZone is the preferred extraction zone.
+// AOI is fallback only.
+// -----------------------------------------------------
+
+function getZoneForMasking() {
+  if (activeSampleZone) {
+    return activeSampleZone;
+  }
+
+  return activeRoi;
+}
+
+function buildOverlapDictionary(zoneGeometry, aoiGeometry) {
+  var zone = ee.Geometry(zoneGeometry);
+  var aoi = ee.Geometry(aoiGeometry);
+
+  var zoneArea = ee.Number(zone.area(1));
+
+  var overlapArea = ee.Number(
+    zone.intersection(aoi, ee.ErrorMargin(1)).area(1)
+  );
+
+  var overlapPercent = ee.Number(
+    ee.Algorithms.If(
+      zoneArea.gt(0),
+      overlapArea.divide(zoneArea).multiply(100),
+      0
+    )
+  );
+
+  return ee.Dictionary({
+    zone_area_m2: zoneArea,
+    overlap_area_m2: overlapArea,
+    overlap_percent: overlapPercent
+  });
+}
+
+
+// -----------------------------------------------------
+// PART 4A-07 — MASK BUILDER
+// Threshold is calculated from sampleZone/AOI only.
+// Mask is clipped to sampleZone/AOI only.
+// -----------------------------------------------------
+
+function buildMaskFromChange(changeImage, zoneGeometry, selectedMaskMode, percentileValue, minValue, maxValue, scale) {
+  var band = changeImage.select('change');
+
+  var validCount = getValidPixelCount(
+    changeImage,
+    'change',
+    zoneGeometry,
+    scale
+  );
+
+  var threshold = ee.Number(0);
+  var rawMask = ee.Image(0).rename('change');
+
+  if (selectedMaskMode === 'High Percentile') {
+    var highInfo = getPercentileThresholdFromZone(
+      changeImage,
+      'change',
+      zoneGeometry,
+      percentileValue,
+      scale,
+      999999
+    );
+
+    threshold = highInfo.threshold;
+    rawMask = band.gte(threshold);
+  }
+
+  if (selectedMaskMode === 'Low Percentile') {
+    var lowInfo = getPercentileThresholdFromZone(
+      changeImage,
+      'change',
+      zoneGeometry,
+      100 - percentileValue,
+      scale,
+      -999999
+    );
+
+    threshold = lowInfo.threshold;
+    rawMask = band.lte(threshold);
+  }
+
+  if (selectedMaskMode === 'Manual Range') {
+    threshold = ee.Number(minValue);
+
+    rawMask = band
+      .gte(minValue)
+      .and(band.lte(maxValue));
+  }
+
+  // REV B — SD bands use a zone-specific mean and population SD estimated
+  // by ee.Reducer.stdDev(). The zero-change line is a separate reference.
+  if (selectedMaskMode === 'Standard Deviation') {
+    var meanSd = ee.Dictionary(band.reduceRegion({
+      reducer: ee.Reducer.mean().combine({reducer2: ee.Reducer.stdDev(), sharedInputs: true}),
+      geometry: zoneGeometry, scale: scale, maxPixels: 1e13, bestEffort: true, tileScale: 4
+    }));
+    var mu = ee.Number(ee.Algorithms.If(validCount.gt(0), meanSd.get('change_mean'), 0));
+    var sd = ee.Number(ee.Algorithms.If(validCount.gt(0), meanSd.get('change_stdDev'), 0));
+    var low = mu.subtract(sd.multiply(stdFactor));
+    var high = mu.add(sd.multiply(stdFactor));
+    threshold = ee.Number(ee.Algorithms.If(
+      stdTail === 'Negative (below mean - k SD)', low, high));
+    if (stdTail === 'Negative (below mean - k SD)') rawMask = band.lte(low);
+    else if (stdTail === 'Outside ±k SD') rawMask = band.lte(low).or(band.gte(high));
+    else if (stdTail === 'Inside ±k SD') rawMask = band.gte(low).and(band.lte(high));
+    else rawMask = band.gte(high);
+    // Constant arrays should not be labeled as anomalies.
+    rawMask = rawMask.and(ee.Image.constant(sd.gt(1e-9)));
+  }
+
+  rawMask = ee.Image(
+    ee.Algorithms.If(
+      validCount.gt(0),
+      rawMask,
+      ee.Image(0).rename('change')
+    )
+  );
+
+  var visibleMask = ee.Image(1)
+    .updateMask(rawMask)
+    .clip(zoneGeometry)
+    .rename('mask');
+
+  return {
+    mask: visibleMask,
+    validCount: validCount,
+    threshold: threshold
+  };
+}
+
+
+// -----------------------------------------------------
+// PART 4A-08 — MASK STATISTICS
+// -----------------------------------------------------
+
+function calculateMaskStats(maskImage, zoneGeometry, scale) {
+  var pixelArea = ee.Image.pixelArea().rename('area');
+
+  var totalAreaDict = pixelArea.reduceRegion({
+    reducer: ee.Reducer.sum(),
+    geometry: zoneGeometry,
+    scale: scale,
+    maxPixels: 1e13,
+    bestEffort: true,
+    tileScale: 4
+  });
+
+  var maskedAreaDict = pixelArea.updateMask(maskImage).reduceRegion({
+    reducer: ee.Reducer.sum(),
+    geometry: zoneGeometry,
+    scale: scale,
+    maxPixels: 1e13,
+    bestEffort: true,
+    tileScale: 4
+  });
+
+  var maskCountDict = maskImage.reduceRegion({
+    reducer: ee.Reducer.count(),
+    geometry: zoneGeometry,
+    scale: scale,
+    maxPixels: 1e13,
+    bestEffort: true,
+    tileScale: 4
+  });
+
+  var totalArea = ee.Number(
+    ee.Algorithms.If(
+      totalAreaDict.contains('area'),
+      totalAreaDict.get('area'),
+      0
+    )
+  );
+
+  var maskedArea = ee.Number(
+    ee.Algorithms.If(
+      maskedAreaDict.contains('area'),
+      maskedAreaDict.get('area'),
+      0
+    )
+  );
+
+  var maskedPixelCount = ee.Number(
+    ee.Algorithms.If(
+      maskCountDict.contains('mask'),
+      maskCountDict.get('mask'),
+      0
+    )
+  );
+
+  var maskedPercent = ee.Number(
+    ee.Algorithms.If(
+      totalArea.gt(0),
+      maskedArea.divide(totalArea).multiply(100),
+      0
+    )
+  );
+
+  return ee.Dictionary({
+    total_area_m2: totalArea,
+    total_area_acres: totalArea.divide(4046.8564224),
+    masked_area_m2: maskedArea,
+    masked_area_acres: maskedArea.divide(4046.8564224),
+    masked_percent: maskedPercent,
+    masked_pixel_count: maskedPixelCount
+  });
+}
+
+
+// -----------------------------------------------------
+// PART 4A-09 — CHANGE / MASK RUNTIME
+// -----------------------------------------------------
+
+function buildChangeMaskLayer() {
+  readControlValues();
+  if (!requireFreshScenesForAnalysis()) return;
+  updateModeLabel();
+
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'Draw AOI before building change/mask layers.'
+    );
+    return;
+  }
+
+  if (!p1Scene || !p2Scene) {
+    statusLabel.setValue(
+      'Build P1 and P2 radar scenes before building change/mask layers.'
+    );
+    return;
+  }
+
+  if (!canCompareProducts()) {
+    statusLabel.setValue(
+      'Change/mask tools require P1 and P2 to use the same sensor and same comparable product.\n\n' +
+      'Current scene setup:\n' +
+      getSceneSummaryText()
+    );
+    return;
+  }
+
+  var zoneGeometry = getZoneForMasking();
+
+  if (!zoneGeometry) {
+    statusLabel.setValue(
+      'No valid AOI or sampleZone exists for mask/stat extraction.'
+    );
+    return;
+  }
+
+  var zoneName = getZoneNameClient();
+  var scale = p1Scene.scale || 10;
+
+  statusLabel.setValue(
+    'Building change/mask layer...\n\n' +
+    'Threshold/stat zone: ' + zoneName + '\n' +
+    'Product: ' + p1Product + '\n' +
+    'Change mode: ' + changeMode + '\n' +
+    'Mask mode: ' + maskMode
+  );
+
+  var changeImage = buildChangeImageFromScenes(
+    p1Scene,
+    p2Scene,
+    p1Product,
+    changeMode
+  ).clip(activeRoi);
+
+  var maskResult = buildMaskFromChange(
+    changeImage,
+    zoneGeometry,
+    maskMode,
+    maskPercentile,
+    manualMin,
+    manualMax,
+    scale
+  );
+
+  var maskImage = maskResult.mask;
+
+  var statsDict = calculateMaskStats(
+    maskImage,
+    zoneGeometry,
+    scale
+  );
+
+  var overlapDict = buildOverlapDictionary(
+    zoneGeometry,
+    activeRoi
+  );
+
+  var diagnosticDict = ee.Dictionary({
+    valid_pixels_in_threshold_zone: maskResult.validCount,
+    threshold_value: maskResult.threshold
+  })
+    .combine(statsDict)
+    .combine(overlapDict);
+
+  layerChange.setEeObject(changeImage);
+  layerChange.setVisParams(
+    changeMode === 'Percent Change' ? PERCENT_CHANGE_VIS : CHANGE_VIS
+  );
+  layerChange.setName(
+    'Change | ' + p1Product + ' | ' + changeMode
+  );
+  layerChange.setOpacity(1.0);
+  layerChange.setShown(true);
+
+  layerMask.setEeObject(maskImage);
+  layerMask.setVisParams(MASK_VIS);
+  layerMask.setName(
+    'Mask | ' + maskMode + ' | ' + zoneName
+  );
+  layerMask.setOpacity(0.90);
+  layerMask.setShown(true);
+
+  revBRefreshInsights(changeImage, zoneGeometry, scale, maskResult);
+
+  diagnosticDict.evaluate(function(result) {
+    if (!result) {
+      statusLabel.setValue(
+        'Change/mask layer attempted, but diagnostics did not return.'
+      );
+      return;
+    }
+
+    var validPixels = Number(result.valid_pixels_in_threshold_zone || 0);
+    var threshold = Number(result.threshold_value || 0);
+
+//Section 08//
+    var totalAcres = Number(result.total_area_acres || 0);
+    var maskedAcres = Number(result.masked_area_acres || 0);
+    var maskedPercent = Number(result.masked_percent || 0);
+    var maskedPixelCount = Number(result.masked_pixel_count || 0);
+
+    var overlapPercent = Number(result.overlap_percent || 0);
+
+    var message =
+      'DIAGNOSTIC RESULT — CHANGE / MASK\n\n' +
+
+      'Scene context:\n' +
+      getSceneSummaryText() + '\n\n' +
+
+      'Product: ' + p1Product + '\n' +
+      'Change mode: ' + changeMode + '\n' +
+      'Mask mode: ' + maskMode + '\n' +
+      'Threshold/stat zone: ' + zoneName + '\n\n' +
+
+      'sampleZone purpose:\n' +
+      'The threshold and mask statistics are calculated from the local ' + zoneName + ' value distribution.\n\n' +
+
+      'Overlap check:\n' +
+      zoneName + ' overlap with AOI: ' + formatNumberClient(overlapPercent, 2) + '%\n\n' +
+
+      'Threshold result:\n' +
+      'Valid change pixels in ' + zoneName + ': ' + validPixels + '\n' +
+      'Threshold value: ' + formatNumberClient(threshold, 6) + '\n\n' +
+
+      'Area / pixel statistics:\n' +
+      zoneName + ' area: ' + formatNumberClient(totalAcres, 3) + ' acres\n' +
+      'Masked area: ' + formatNumberClient(maskedAcres, 3) + ' acres\n' +
+      'Masked percent of ' + zoneName + ': ' + formatNumberClient(maskedPercent, 2) + '%\n' +
+      'Masked pixel count: ' + maskedPixelCount + '\n\n';
+
+    if (activeSampleZone && overlapPercent <= 0) {
+      message +=
+        'STATUS: WARNING\n' +
+        'sampleZone does not overlap AOI. The mask/stat result may be empty or invalid for this AOI.';
+    } else if (validPixels === 0) {
+      message +=
+        'STATUS: WARNING\n' +
+        'No valid change pixels were found in the threshold/stat zone.';
+    } else if (maskedPixelCount === 0) {
+      message +=
+        'STATUS: VALID CHANGE IMAGE, EMPTY MASK\n' +
+        'The change image has valid pixels, but no pixels passed the selected mask rule.\n' +
+        'Try a lower High Percentile, a higher Low Percentile, or Manual Range.';
+    } else {
+      message +=
+        'STATUS: PASS\n' +
+        'sampleZone threshold/mask workflow completed successfully.';
+    }
+
+    statusLabel.setValue(message);
+  });
+}
+
+
+// -----------------------------------------------------
+// PART 4C — HIDDEN EXPORT TOOLS PANEL
+// v0.7.8
+//
+// Purpose:
+// - Keep left control panel simple.
+// - Hide export controls until user opens them.
+// - Create Google Drive export tasks for:
+//   P1, P2, Change, Mask, Diagnostics CSV.
+// -----------------------------------------------------
+
+
+// -----------------------------------------------------
+// PART 4C-01 — EXPORT HELPERS
+// -----------------------------------------------------
+
+function sanitizeExportNameClient(nameText) {
+  var text = String(nameText || 'GEE_Export');
+
+  text = text.replace(/[^A-Za-z0-9_\-]+/g, '_');
+  text = text.replace(/_+/g, '_');
+
+  if (text.length > 80) {
+    text = text.substring(0, 80);
+  }
+
+  return text;
+}
+
+function getExportPrefix() {
+  return sanitizeExportNameClient(exportPrefixBox.getValue());
+}
+
+function getExportFolder() {
+  return sanitizeExportNameClient(exportFolderBox.getValue());
+}
+
+function getExportScale() {
+  var selectedScale = parseNumberOrDefault(exportScaleBox.getValue(), 10);
+
+  if (selectedScale <= 0) {
+    return 10;
+  }
+
+  return selectedScale;
+}
+
+function requireBuiltScenesForExport() {
+  readControlValues();
+  if (!requireFreshScenesForAnalysis()) return false;
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'Export blocked: draw AOI first.'
+    );
+    return false;
+  }
+
+  if (!p1Scene || !p2Scene) {
+    statusLabel.setValue(
+      'Export blocked: build P1 and P2 radar scenes first.'
+    );
+    return false;
+  }
+
+  return true;
+}
+
+function requireComparableForExport() {
+  if (!canCompareProducts()) {
+    statusLabel.setValue(
+      'Export blocked: Change/Mask exports require P1 and P2 to use the same sensor and same comparable product.'
+    );
+    return false;
+  }
+
+  return true;
+}
+
+function getP1ExportImage() {
+  return getRadarView(p1Scene, p1Product)
+    .image
+    .toFloat()
+    .clip(activeRoi);
+}
+
+function getP2ExportImage() {
+  return getRadarView(p2Scene, p2Product)
+    .image
+    .toFloat()
+    .clip(activeRoi);
+}
+
+function getChangeExportImage() {
+  return buildChangeImageFromScenes(
+    p1Scene,
+    p2Scene,
+    p1Product,
+    changeMode
+  ).toFloat().clip(activeRoi);
+}
+
+function getMaskExportPackage() {
+  var zoneGeometry = getZoneForMasking();
+  var scale = p1Scene.scale || getExportScale();
+
+  var changeImage = getChangeExportImage();
+
+  var maskResult = buildMaskFromChange(
+    changeImage,
+    zoneGeometry,
+    maskMode,
+    maskPercentile,
+    manualMin,
+    manualMax,
+    scale
+  );
+
+  return {
+    zone: zoneGeometry,
+    changeImage: changeImage,
+    maskImage: maskResult.mask.toByte(),
+    validCount: maskResult.validCount,
+    threshold: maskResult.threshold,
+    scale: scale
+  };
+}
+
+function queueImageExport(image, description, regionGeometry, scaleValue) {
+  Export.image.toDrive({
+    image: image,
+    description: description,
+    folder: getExportFolder(),
+    fileNamePrefix: description,
+    region: regionGeometry,
+    scale: scaleValue,
+    maxPixels: 1e13,
+    fileFormat: 'GeoTIFF'
+  });
+}
+
+
+// -----------------------------------------------------
+// PART 4C-02 — EXPORT ACTIONS
+// -----------------------------------------------------
+
+function exportP1GeoTiff() {
+  readControlValues();
+
+  if (!requireBuiltScenesForExport()) {
+    return;
+  }
+
+  var prefix = getExportPrefix();
+  var scale = getExportScale();
+
+  var name =
+    prefix +
+    '_P1_' +
+    sanitizeExportNameClient(p1Sensor) +
+    '_' +
+    sanitizeExportNameClient(p1Product) +
+    '_' +
+    sanitizeExportNameClient(p1Year + '_' + p1Month);
+
+  queueImageExport(
+    getP1ExportImage(),
+    name,
+    activeRoi,
+    scale
+  );
+
+  statusLabel.setValue(
+    'Export task created: P1 GeoTIFF\n\n' +
+    'Open the Tasks tab and click Run to start the export.\n' +
+    'Export name: ' + name
+  );
+}
+
+function exportP2GeoTiff() {
+  readControlValues();
+
+  if (!requireBuiltScenesForExport()) {
+    return;
+  }
+
+  var prefix = getExportPrefix();
+  var scale = getExportScale();
+
+  var name =
+    prefix +
+    '_P2_' +
+    sanitizeExportNameClient(p2Sensor) +
+    '_' +
+    sanitizeExportNameClient(p2Product) +
+    '_' +
+    sanitizeExportNameClient(p2Year + '_' + p2Month);
+
+  queueImageExport(
+    getP2ExportImage(),
+    name,
+    activeRoi,
+    scale
+  );
+
+  statusLabel.setValue(
+    'Export task created: P2 GeoTIFF\n\n' +
+    'Open the Tasks tab and click Run to start the export.\n' +
+    'Export name: ' + name
+  );
+}
+
+
+//Section 09//
+function exportChangeGeoTiff() {
+  readControlValues();
+
+  if (!requireBuiltScenesForExport()) {
+    return;
+  }
+
+  if (!requireComparableForExport()) {
+    return;
+  }
+
+  var prefix = getExportPrefix();
+  var scale = getExportScale();
+
+  var name =
+    prefix +
+    '_CHANGE_' +
+    sanitizeExportNameClient(p1Product) +
+    '_' +
+    sanitizeExportNameClient(changeMode);
+
+  queueImageExport(
+    getChangeExportImage(),
+    name,
+    activeRoi,
+    scale
+  );
+
+  statusLabel.setValue(
+    'Export task created: Change GeoTIFF\n\n' +
+    'Open the Tasks tab and click Run to start the export.\n' +
+    'Export name: ' + name
+  );
+}
+
+function exportMaskGeoTiff() {
+  readControlValues();
+
+  if (!requireBuiltScenesForExport()) {
+    return;
+  }
+
+  if (!requireComparableForExport()) {
+    return;
+  }
+
+  var zoneGeometry = getZoneForMasking();
+
+  if (!zoneGeometry) {
+    statusLabel.setValue(
+      'Export blocked: no AOI or sampleZone exists for mask export.'
+    );
+    return;
+  }
+
+  var prefix = getExportPrefix();
+  var scale = getExportScale();
+
+  var maskPackage = getMaskExportPackage();
+
+  var name =
+    prefix +
+    '_MASK_' +
+    sanitizeExportNameClient(maskMode) +
+    '_' +
+    sanitizeExportNameClient(activeSampleZone ? 'sampleZone' : 'AOI');
+
+  queueImageExport(
+    maskPackage.maskImage,
+    name,
+    zoneGeometry,
+    scale
+  );
+
+  statusLabel.setValue(
+    'Export task created: Mask GeoTIFF\n\n' +
+    'Open the Tasks tab and click Run to start the export.\n' +
+    'Export name: ' + name + '\n\n' +
+    'Mask export region: ' + (activeSampleZone ? 'sampleZone' : 'AOI')
+  );
+}
+
+function exportDiagnosticsCsv() {
+  readControlValues();
+
+  if (!requireBuiltScenesForExport()) {
+    return;
+  }
+
+  if (!requireComparableForExport()) {
+    return;
+  }
+
+  var zoneGeometry = getZoneForMasking();
+
+  if (!zoneGeometry) {
+    statusLabel.setValue(
+      'Export blocked: no AOI or sampleZone exists for diagnostics export.'
+    );
+    return;
+  }
+
+  var prefix = getExportPrefix();
+  var scale = getExportScale();
+
+  var maskPackage = getMaskExportPackage();
+
+  var statsDict = calculateMaskStats(
+    maskPackage.maskImage,
+    zoneGeometry,
+    scale
+  );
+
+  var overlapDict = buildOverlapDictionary(
+    zoneGeometry,
+    activeRoi
+  );
+
+  var diagnostics = ee.Dictionary({
+    project: PROJECT_NAME,
+    export_type: 'diagnostics_csv',
+
+    p1_sensor: p1Sensor,
+    p1_product: p1Product,
+    p1_year: p1Year,
+    p1_month: p1Month,
+    p1_window: p1FillWindow,
+
+    p2_sensor: p2Sensor,
+    p2_product: p2Product,
+    p2_year: p2Year,
+    p2_month: p2Month,
+    p2_window: p2FillWindow,
+
+    change_mode: changeMode,
+    mask_mode: maskMode,
+    mask_percentile: maskPercentile,
+    manual_min: manualMin,
+    manual_max: manualMax,
+
+    threshold_zone: activeSampleZone ? 'sampleZone' : 'AOI',
+    valid_pixels_in_threshold_zone: maskPackage.validCount,
+    threshold_value: maskPackage.threshold,
+    export_scale_meters: scale
+  })
+    .combine(statsDict)
+    .combine(overlapDict);
+
+  var diagnosticFeature = ee.Feature(
+    zoneGeometry,
+    diagnostics
+  );
+
+  var diagnosticTable = ee.FeatureCollection([
+    diagnosticFeature
+  ]);
+
+  var name =
+    prefix +
+    '_DIAGNOSTICS_' +
+    sanitizeExportNameClient(p1Product) +
+    '_' +
+    sanitizeExportNameClient(maskMode);
+
+  Export.table.toDrive({
+    collection: diagnosticTable,
+    description: name,
+    folder: getExportFolder(),
+    fileNamePrefix: name,
+    fileFormat: 'CSV'
+  });
+
+  statusLabel.setValue(
+    'Export task created: Diagnostics CSV\n\n' +
+    'Open the Tasks tab and click Run to start the export.\n' +
+    'Export name: ' + name + '\n\n' +
+    'CSV includes scene context, threshold, sampleZone/AOI overlap, area, masked area, percent, and pixel count.'
+  );
+}
+
+
+// -----------------------------------------------------
+// PART 4C-03 — COMPARE / MASK CONTROLS
+// -----------------------------------------------------
+
+panel.add(ui.Label({
+  value: 'Compare / Mask Tools',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+var compareBtn = ui.Button({
+  label: 'Build Change / Mask Layer',
+  onClick: buildChangeMaskLayer,
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+panel.add(compareBtn);
+
+
+// -----------------------------------------------------
+// PART 4C-04 — HIDDEN EXPORT PANEL UI
+// -----------------------------------------------------
+
+var exportPanelShown = false;
+
+var exportToggleBtn = ui.Button({
+  label: 'Show Export Tools',
+  onClick: function() {
+    exportPanelShown = !exportPanelShown;
+
+    exportPanel.style().set('shown', exportPanelShown);
+
+    exportToggleBtn.setLabel(
+      exportPanelShown ? 'Hide Export Tools' : 'Show Export Tools'
+    );
+  },
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+panel.add(exportToggleBtn);
+
+var exportPanel = ui.Panel({
+  style: {
+    shown: false,
+    padding: '6px 0 0 0'
+  }
+});
+
+panel.add(exportPanel);
+
+exportPanel.add(ui.Label({
+  value: 'Export Tools',
+  style: {
+    fontWeight: 'bold',
+    margin: '8px 0 4px 0'
+  }
+}));
+
+exportPanel.add(ui.Label({
+  value:
+    'These buttons create export tasks only. After creating a task, open the Tasks tab and click Run.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+exportPanel.add(ui.Label('Export File Prefix'));
+
+var exportPrefixBox = ui.Textbox({
+  value: 'GEE_ExoticRadar',
+  placeholder: 'Example: My_Site_Test',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+exportPanel.add(exportPrefixBox);
+
+exportPanel.add(ui.Label('Drive Folder Name'));
+
+var exportFolderBox = ui.Textbox({
+  value: 'GEE_Exports',
+  placeholder: 'Example: GEE_Exports',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+exportPanel.add(exportFolderBox);
+
+exportPanel.add(ui.Label('Export Scale meters'));
+
+var exportScaleBox = ui.Textbox({
+  value: '10',
+  placeholder: 'Sentinel-1: 10, ALOS: 25',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+exportPanel.add(exportScaleBox);
+
+exportPanel.add(ui.Button({
+  label: 'Export P1 GeoTIFF',
+  onClick: exportP1GeoTiff,
+  style: {
+    stretch: 'horizontal'
+  }
+}));
+
+exportPanel.add(ui.Button({
+  label: 'Export P2 GeoTIFF',
+  onClick: exportP2GeoTiff,
+  style: {
+    stretch: 'horizontal'
+  }
+}));
+
+exportPanel.add(ui.Button({
+  label: 'Export Change GeoTIFF',
+  onClick: exportChangeGeoTiff,
+  style: {
+    stretch: 'horizontal'
+  }
+}));
+
+exportPanel.add(ui.Button({
+  label: 'Export Mask GeoTIFF',
+  onClick: exportMaskGeoTiff,
+  style: {
+    stretch: 'horizontal'
+  }
+}));
+
+exportPanel.add(ui.Button({
+  label: 'Export Diagnostics CSV',
+
+//Section 10//
+  onClick: exportDiagnosticsCsv,
+  style: {
+    stretch: 'horizontal'
+  }
+}));
+
+print('Part 4C loaded: hidden export tools attached.');
+
+
+// =====================================================
+// MODULE 21 — PART 4B STRETCH / CONTRAST CONTROLS
+// v0.7.7
+//
+// Purpose:
+// - Add safe visual stretch controls without changing radar math.
+// - Supports:
+//   1) Fixed Default
+//   2) Manual Min / Max
+//   3) AOI Percentile Stretch
+//   4) sampleZone Percentile Stretch
+//   5) Active Zone Percentile Stretch
+//
+// Notes:
+// - This affects DISPLAY ONLY.
+// - It does not change pixel values, thresholds, exports, or statistics.
+// - Best used on single-band products such as VV, VH, HH, HV, ratios, or change.
+// - RGB composites should remain on Fixed Default.
+// =====================================================
+
+
+// -----------------------------------------------------
+// PART 4B-01 — STRETCH STATE
+// -----------------------------------------------------
+
+var stretchTarget = 'P1';
+var stretchMode = 'Fixed Default';
+var stretchZoneMode = 'AOI';
+var stretchLowerPct = 2;
+var stretchUpperPct = 98;
+var stretchManualMin = -30;
+var stretchManualMax = 0;
+
+
+// -----------------------------------------------------
+// PART 4B-02 — STRETCH HELPERS
+// -----------------------------------------------------
+
+function getStretchZone() {
+  if (stretchZoneMode === 'sampleZone') {
+    if (activeSampleZone) {
+      return activeSampleZone;
+    }
+
+    return activeRoi;
+  }
+
+  if (stretchZoneMode === 'Active Zone') {
+    if (activeSampleZone) {
+      return activeSampleZone;
+    }
+
+    return activeRoi;
+  }
+
+  return activeRoi;
+}
+
+
+function getDefaultVisForStretchTarget(targetName) {
+  if (targetName === 'P1') {
+    return getRadarView(p1Scene, p1Product).vis;
+  }
+
+  if (targetName === 'P2') {
+    return getRadarView(p2Scene, p2Product).vis;
+  }
+
+  if (targetName === 'Change') {
+    if (changeMode === 'Percent Change') {
+      return PERCENT_CHANGE_VIS;
+    }
+
+    return CHANGE_VIS;
+  }
+
+  return {};
+}
+
+
+function getImageForStretchTarget(targetName) {
+  if (targetName === 'P1') {
+    if (!p1Scene) return null;
+
+    return {
+      image: getRadarView(p1Scene, p1Product).image.rename('stretch_band'),
+      layer: layerP1Main,
+      name: 'P1 ' + p1Product + ' | stretched'
+    };
+  }
+
+  if (targetName === 'P2') {
+    if (!p2Scene) return null;
+
+    return {
+      image: getRadarView(p2Scene, p2Product).image.rename('stretch_band'),
+      layer: layerP2Main,
+      name: 'P2 ' + p2Product + ' | stretched'
+    };
+  }
+
+  if (targetName === 'Change') {
+    if (!p1Scene || !p2Scene) return null;
+    if (!canCompareProducts()) return null;
+
+    var changeImage = buildChangeImageFromScenes(
+      p1Scene,
+      p2Scene,
+      p1Product,
+      changeMode
+    ).clip(activeRoi);
+
+    return {
+      image: changeImage.rename('stretch_band'),
+      layer: layerChange,
+      name: 'Change | ' + p1Product + ' | ' + changeMode + ' | stretched'
+    };
+  }
+
+  return null;
+}
+
+
+function getLayerForStretchTarget(targetName) {
+  if (targetName === 'P1') return layerP1Main;
+  if (targetName === 'P2') return layerP2Main;
+  if (targetName === 'Change') return layerChange;
+  return null;
+}
+
+
+function getClientValueFromPercentileResult(result, percentileValue, fallbackIndex) {
+  if (!result) return null;
+
+  var keys = Object.keys(result);
+
+  if (keys.length === 0) {
+    return null;
+  }
+
+  var searchText = '_p' + String(percentileValue);
+
+  for (var i = 0; i < keys.length; i++) {
+    if (keys[i].indexOf(searchText) !== -1) {
+      return Number(result[keys[i]]);
+    }
+  }
+
+  if (keys[fallbackIndex] !== undefined) {
+    return Number(result[keys[fallbackIndex]]);
+  }
+
+  return null;
+}
+
+
+function makeSafeStretchVis(minValue, maxValue, paletteFallback) {
+  var minClient = Number(minValue);
+  var maxClient = Number(maxValue);
+
+  if (!isFinite(minClient) || !isFinite(maxClient)) {
+    return null;
+  }
+
+  if (minClient === maxClient) {
+    minClient = minClient - 1;
+    maxClient = maxClient + 1;
+  }
+
+  if (minClient > maxClient) {
+    var temp = minClient;
+    minClient = maxClient;
+    maxClient = temp;
+  }
+
+  return {
+    min: minClient,
+    max: maxClient,
+    palette: paletteFallback
+  };
+}
+
+
+// -----------------------------------------------------
+// PART 4B-03 — APPLY STRETCH
+// -----------------------------------------------------
+
+function applyStretchToSelectedLayer() {
+  readControlValues();
+  if (!requireFreshScenesForAnalysis()) return;
+
+  stretchTarget = stretchTargetSelect.getValue();
+  stretchMode = stretchModeSelect.getValue();
+  stretchZoneMode = stretchZoneSelect.getValue();
+
+  stretchLowerPct = parseNumberOrDefault(stretchLowerPctBox.getValue(), 2);
+  stretchUpperPct = parseNumberOrDefault(stretchUpperPctBox.getValue(), 98);
+
+  stretchManualMin = parseNumberOrDefault(stretchManualMinBox.getValue(), -30);
+  stretchManualMax = parseNumberOrDefault(stretchManualMaxBox.getValue(), 0);
+
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'Draw AOI before applying stretch.'
+    );
+    return;
+  }
+
+  var target = getImageForStretchTarget(stretchTarget);
+
+  if (!target) {
+    statusLabel.setValue(
+      'Stretch target is not available yet.\n\n' +
+      'Build the required P1/P2 radar scenes first. For Change stretch, build comparable P1/P2 scenes first.'
+    );
+    return;
+  }
+
+  var defaultVis = getDefaultVisForStretchTarget(stretchTarget);
+  var palette = defaultVis.palette || CHANGE_VIS.palette;
+
+  if (stretchMode === 'Fixed Default') {
+    target.layer.setEeObject(target.image);
+    target.layer.setVisParams(defaultVis);
+    target.layer.setName(target.name + ' | fixed default');
+    target.layer.setShown(true);
+
+    statusLabel.setValue(
+      'Stretch applied: Fixed Default\n' +
+      'Target layer: ' + stretchTarget + '\n' +
+      'This changed display only; pixel values were not modified.'
+    );
+    return;
+  }
+
+  if (stretchMode === 'Manual Min / Max') {
+    var manualVis = makeSafeStretchVis(
+      stretchManualMin,
+      stretchManualMax,
+      palette
+    );
+
+    if (!manualVis) {
+      statusLabel.setValue(
+        'Manual stretch failed. Check min/max values.'
+      );
+      return;
+    }
+
+    target.layer.setEeObject(target.image);
+    target.layer.setVisParams(manualVis);
+    target.layer.setName(target.name + ' | manual stretch');
+    target.layer.setShown(true);
+
+    statusLabel.setValue(
+      'Stretch applied: Manual Min / Max\n' +
+      'Target layer: ' + stretchTarget + '\n' +
+      'Min: ' + manualVis.min + '\n' +
+      'Max: ' + manualVis.max + '\n\n' +
+      'This changed display only; pixel values were not modified.'
+    );
+    return;
+  }
+
+  var zone = getStretchZone();
+
+  if (!zone) {
+    statusLabel.setValue(
+      'No valid stretch zone exists. Draw AOI or sampleZone.'
+    );
+    return;
+  }
+
+  statusLabel.setValue(
+    'Calculating percentile stretch...\n\n' +
+    'Target layer: ' + stretchTarget + '\n' +
+    'Stretch zone: ' + stretchZoneMode + '\n' +
+    'Percentiles: ' + stretchLowerPct + ' / ' + stretchUpperPct
+  );
+
+
+  var pctDict = target.image.reduceRegion({
+    reducer: ee.Reducer.percentile([
+      stretchLowerPct,
+      stretchUpperPct
+    ]),
+    geometry: zone,
+    scale: 30,
+    maxPixels: 1e13,
+    bestEffort: true,
+    tileScale: 4
+  });
+
+  pctDict.evaluate(function(result) {
+    if (!result) {
+      statusLabel.setValue(
+        'Percentile stretch failed. Earth Engine did not return percentile values.'
+      );
+      return;
+    }
+
+    var lowValue = getClientValueFromPercentileResult(
+      result,
+      stretchLowerPct,
+      0
+    );
+
+    var highValue = getClientValueFromPercentileResult(
+      result,
+      stretchUpperPct,
+      1
+    );
+
+    var stretchVis = makeSafeStretchVis(
+      lowValue,
+      highValue,
+      palette
+    );
+
+    if (!stretchVis) {
+      statusLabel.setValue(
+        'Percentile stretch failed. Invalid min/max values returned.'
+      );
+      return;
+    }
+
+    target.layer.setEeObject(target.image);
+    target.layer.setVisParams(stretchVis);
+    target.layer.setName(
+      target.name + ' | ' + stretchZoneMode + ' percentile stretch'
+    );
+    target.layer.setShown(true);
+
+    statusLabel.setValue(
+      'Stretch applied: Percentile Stretch\n\n' +
+      'Target layer: ' + stretchTarget + '\n' +
+      'Stretch zone: ' + stretchZoneMode + '\n' +
+      'Lower percentile: ' + stretchLowerPct + '\n' +
+      'Upper percentile: ' + stretchUpperPct + '\n' +
+      'Display min: ' + stretchVis.min.toFixed(6) + '\n' +
+      'Display max: ' + stretchVis.max.toFixed(6) + '\n\n' +
+      'This changed display only; pixel values, masks, and statistics were not modified.'
+    );
+  });
+}
+
+
+function resetStretchForSelectedLayer() {
+  readControlValues();
+
+  stretchTarget = stretchTargetSelect.getValue();
+
+  var target = getImageForStretchTarget(stretchTarget);
+
+  if (!target) {
+    statusLabel.setValue(
+      'Cannot reset stretch. Target layer has not been built yet.'
+    );
+    return;
+  }
+
+  var defaultVis = getDefaultVisForStretchTarget(stretchTarget);
+
+  target.layer.setEeObject(target.image);
+  target.layer.setVisParams(defaultVis);
+  target.layer.setName(target.name + ' | fixed default');
+  target.layer.setShown(true);
+
+  statusLabel.setValue(
+    'Stretch reset to Fixed Default.\n' +
+    'Target layer: ' + stretchTarget
+  );
+}
+
+
+// -----------------------------------------------------
+// PART 4B-04 — STRETCH UI CONTROLS
+// -----------------------------------------------------
+
+advancedPanel.add(ui.Label({
+  value: 'Stretch / Contrast Controls',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+advancedPanel.add(ui.Label({
+  value:
+    'Stretch changes display only. It does not alter radar values, thresholds, masks, statistics, or exports.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+advancedPanel.add(ui.Label('Stretch Target Layer'));
+
+var stretchTargetSelect = ui.Select({
+  items: [
+    'P1',
+    'P2',
+    'Change'
+  ],
+  value: 'P1',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(stretchTargetSelect);
+
+advancedPanel.add(ui.Label('Stretch Mode'));
+
+var stretchModeSelect = ui.Select({
+  items: [
+    'Fixed Default',
+    'Manual Min / Max',
+    'AOI Percentile Stretch',
+    'sampleZone Percentile Stretch',
+    'Active Zone Percentile Stretch'
+  ],
+  value: 'Fixed Default',
+  style: {
+    stretch: 'horizontal'
+  },
+  onChange: function(v) {
+    if (v === 'AOI Percentile Stretch') {
+      stretchZoneSelect.setValue('AOI', false);
+    }
+
+    if (v === 'sampleZone Percentile Stretch') {
+      stretchZoneSelect.setValue('sampleZone', false);
+    }
+
+    if (v === 'Active Zone Percentile Stretch') {
+      stretchZoneSelect.setValue('Active Zone', false);
+    }
+  }
+});
+
+advancedPanel.add(stretchModeSelect);
+
+advancedPanel.add(ui.Label('Stretch Zone'));
+
+var stretchZoneSelect = ui.Select({
+  items: [
+    'AOI',
+    'sampleZone',
+    'Active Zone'
+  ],
+  value: 'AOI',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(stretchZoneSelect);
+
+advancedPanel.add(ui.Label('Lower Percentile'));
+
+var stretchLowerPctBox = ui.Textbox({
+  value: String(stretchLowerPct),
+  placeholder: 'Example: 2',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(stretchLowerPctBox);
+
+advancedPanel.add(ui.Label('Upper Percentile'));
+
+var stretchUpperPctBox = ui.Textbox({
+  value: String(stretchUpperPct),
+  placeholder: 'Example: 98',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(stretchUpperPctBox);
+
+advancedPanel.add(ui.Label('Manual Display Min'));
+
+var stretchManualMinBox = ui.Textbox({
+  value: String(stretchManualMin),
+  placeholder: 'Example: -30',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(stretchManualMinBox);
+
+advancedPanel.add(ui.Label('Manual Display Max'));
+
+var stretchManualMaxBox = ui.Textbox({
+  value: String(stretchManualMax),
+  placeholder: 'Example: 0',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(stretchManualMaxBox);
+
+var applyStretchBtn = ui.Button({
+  label: 'Apply Stretch to Selected Layer',
+  onClick: applyStretchToSelectedLayer,
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(applyStretchBtn);
+
+var resetStretchBtn = ui.Button({
+  label: 'Reset Selected Layer Stretch',
+  onClick: resetStretchForSelectedLayer,
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(resetStretchBtn);
+
+print('Part 4B loaded: stretch / contrast controls attached.');
+
+
+// =====================================================
+// MODULE 21 — INIT
+// v0.7.1 SAFE VERSION
+// =====================================================
+
+initializeGeometryImportLayers();
+updateAoiLayer();
+updateSampleLayer();
+updateModeLabel();
+
+print(PROJECT_NAME + ' Clean Restart v0.7.1 loaded.');
+print('Geometry Imports should show AOI and sampleZone.');
+print('Drawing AOI/sampleZone should not trigger call-stack errors.');
+print('Build / Refresh should build P1 and P2 radar scenes.');
+
+
+//Section 12//
+// =====================================================
+// MODULE 22 — PART 4D ALOS PALSAR VALIDATION TOOLS
+// v0.7.9
+//
+// Purpose:
+// - Validate ALOS PALSAR availability and product behavior.
+// - Keep UI clean by placing tools in a hidden Advanced section.
+// - Does not alter core radar, mask, stretch, or export logic.
+// =====================================================
+
+
+// -----------------------------------------------------
+// PART 4D-01 — ALOS VALIDATION HELPERS
+// -----------------------------------------------------
+
+function getAlosCollectionForValidation(yearString, roi) {
+  var year = parseIntOrDefault(yearString, 2020);
+
+  var start = ee.Date.fromYMD(year, 1, 1);
+  var end = ee.Date.fromYMD(year + 1, 1, 1);
+
+  return getMergedAlosSarHHHVCollection()
+    .filterDate(start, end)
+    .filterBounds(roi);
+}
+
+function validateAlosAvailability() {
+  readControlValues();
+
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'ALOS validation blocked: draw AOI first.'
+    );
+    return;
+  }
+
+  var selectedYear = alosValidationYearSelect.getValue();
+
+  statusLabel.setValue(
+    'Running ALOS availability validation...\n\n' +
+    'AOI: active AOI\n' +
+    'Year: ' + selectedYear
+  );
+
+  var collection = getAlosCollectionForValidation(
+    selectedYear,
+    activeRoi
+  );
+
+  var diagnostics = ee.Dictionary({
+    alos_year: selectedYear,
+    alos_image_count: collection.size()
+  });
+
+  diagnostics.evaluate(function(result) {
+    if (!result) {
+      statusLabel.setValue(
+        'ALOS validation failed: Earth Engine did not return diagnostics.'
+      );
+      return;
+    }
+
+    var count = Number(result.alos_image_count || 0);
+
+    var message =
+      'ALOS VALIDATION RESULT\n\n' +
+      'Year: ' + selectedYear + '\n' +
+      'Image count intersecting AOI: ' + count + '\n\n';
+
+    if (count > 0) {
+      message +=
+        'STATUS: PASS\n' +
+        'ALOS annual mosaic data exists for this AOI/year.\n\n' +
+        'Next: test HH, HV, ratio, and RGB products.';
+    } else {
+      message +=
+        'STATUS: WARNING\n' +
+        'No ALOS annual mosaic image was found for this AOI/year.\n\n' +
+        'Try another year or a larger AOI.';
+    }
+
+    statusLabel.setValue(message);
+  });
+}
+
+
+function setBothPeriodsToAlosProduct(productName) {
+  p1Sensor = 'ALOS PALSAR';
+  p2Sensor = 'ALOS PALSAR';
+
+  p1Product = productName;
+  p2Product = productName;
+
+  p1SensorSelect.setValue('ALOS PALSAR', true);
+  p2SensorSelect.setValue('ALOS PALSAR', true);
+
+  p1ProductSelect.setValue(productName, false);
+  p2ProductSelect.setValue(productName, false);
+
+  p1Year = alosValidationYearSelect.getValue();
+  p2Year = alosValidationYearSelect.getValue();
+
+  p1YearSelect.setValue(p1Year, false);
+  p2YearSelect.setValue(p2Year, false);
+
+  statusLabel.setValue(
+    'ALOS product selected for both periods:\n\n' +
+    productName + '\n\n' +
+    'P1 and P2 year set to: ' + p1Year + '\n\n' +
+    'Now click Build / Refresh Radar Scenes.\n\n' +
+    'ALOS note: month, search window, and orbit pass do not apply.'
+  );
+
+  updateModeLabel();
+}
+
+
+function runAlosProductSelectionSmokeTest() {
+  var productName = alosProductValidationSelect.getValue();
+
+  setBothPeriodsToAlosProduct(productName);
+}
+
+
+function summarizeAlosValidationPlan() {
+  statusLabel.setValue(
+    'ALOS VALIDATION PLAN\n\n' +
+    '1. Draw AOI.\n' +
+    '2. Choose ALOS validation year.\n' +
+    '3. Click Validate ALOS Availability.\n' +
+    '4. Select an ALOS product.\n' +
+    '5. Click Set P1/P2 to Selected ALOS Product.\n' +
+    '6. Click Build / Refresh Radar Scenes.\n' +
+    '7. Confirm layer builds and image count is greater than zero.\n\n' +
+
+    'Products to validate:\n' +
+    '- HH Backscatter\n' +
+    '- HV Backscatter\n' +
+    '- HH/HV Ratio dB\n' +
+    '- HH/HV Raw Ratio\n' +
+    '- Radar RGB Composite\n\n' +
+
+    'Note: ALOS uses annual mosaics. Month, ±15/±30 day windows, and Sentinel-1 orbit pass do not apply.'
+  );
+}
+
+
+// -----------------------------------------------------
+// PART 4D-02 — HIDDEN ALOS VALIDATION UI
+// -----------------------------------------------------
+
+advancedPanel.add(ui.Label({
+  value: 'ALOS PALSAR Validation Tools',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+advancedPanel.add(ui.Label({
+  value:
+    'Use this section to validate ALOS separately before expanding the sensor system. These controls do not change the core workflow until you click the product-selection button.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+advancedPanel.add(ui.Label('ALOS Validation Year'));
+
+var alosValidationYearSelect = ui.Select({
+  items: YEAR_OPTIONS,
+  value: '2020',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(alosValidationYearSelect);
+
+var validateAlosBtn = ui.Button({
+  label: 'Validate ALOS Availability for AOI / Year',
+  onClick: validateAlosAvailability,
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(validateAlosBtn);
+
+advancedPanel.add(ui.Label('ALOS Product Smoke Test'));
+
+var alosProductValidationSelect = ui.Select({
+  items: ALOS_PRODUCTS,
+  value: 'HH Backscatter',
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(alosProductValidationSelect);
+
+var setAlosProductBtn = ui.Button({
+  label: 'Set P1/P2 to Selected ALOS Product',
+  onClick: runAlosProductSelectionSmokeTest,
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(setAlosProductBtn);
+
+var alosPlanBtn = ui.Button({
+  label: 'Show ALOS Validation Plan',
+  onClick: summarizeAlosValidationPlan,
+  style: {
+    stretch: 'horizontal'
+  }
+});
+
+advancedPanel.add(alosPlanBtn);
+
+print('Part 4D loaded: ALOS validation tools attached.');
+
+
+// =====================================================
+// MODULE 23 — PART 4E VIEWPORT STRETCH + CHANGE AUTOGAIN
+// v0.8.1
+//
+// Purpose:
+// - Add viewport/current-map-window stretch.
+// - Add automatic change-layer contrast stretch.
+// - Detect near-zero change ranges.
+// - Warn when ALOS compares the same annual mosaic year.
+// - Does not alter raw pixels, exports, or statistics.
+// =====================================================
+
+
+// -----------------------------------------------------
+// PART 4E-01 — VIEWPORT GEOMETRY HELPER
+// -----------------------------------------------------
+
+function getViewportGeometry() {
+  var bounds = Map.getBounds();
+
+  // Expected client-side format: [west, south, east, north]
+  return ee.Geometry.Rectangle(
+    [
+      bounds[0],
+      bounds[1],
+      bounds[2],
+      bounds[3]
+    ],
+    null,
+    false
+  );
+}
+
+
+// -----------------------------------------------------
+// PART 4E-02 — CHANGE RANGE DIAGNOSTIC
+// -----------------------------------------------------
+
+function getChangeRangeDictionary(changeImage, geometry, scale) {
+  var band = changeImage.select('change');
+
+  var rangeDict = band.reduceRegion({
+    reducer: ee.Reducer.minMax()
+      .combine({
+        reducer2: ee.Reducer.mean(),
+        sharedInputs: true
+      })
+      .combine({
+        reducer2: ee.Reducer.stdDev(),
+        sharedInputs: true
+      }),
+    geometry: geometry,
+    scale: scale,
+    maxPixels: 1e13,
+    bestEffort: true,
+    tileScale: 4
+  });
+
+  return ee.Dictionary(rangeDict);
+}
+
+
+function isAlosSameYearComparison() {
+  return (
+    p1Sensor === 'ALOS PALSAR' &&
+    p2Sensor === 'ALOS PALSAR' &&
+    p1Year === p2Year
+  );
+}
+
+
+// -----------------------------------------------------
+// PART 4E-03 — VIEWPORT STRETCH FOR ANY SELECTED TARGET
+// -----------------------------------------------------
+
+function applyViewportStretchToSelectedLayer() {
+
+//Section 13//
+
+  readControlValues();
+  if (!requireFreshScenesForAnalysis()) return;
+
+  var targetName = stretchTargetSelect.getValue();
+
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'Viewport stretch blocked: draw AOI and build a layer first.'
+    );
+    return;
+  }
+
+  var target = getImageForStretchTarget(targetName);
+
+  if (!target) {
+    statusLabel.setValue(
+      'Viewport stretch blocked: selected layer is not available yet.\n\n' +
+      'Build the target layer first.'
+    );
+    return;
+  }
+
+  var viewportGeometry = getViewportGeometry();
+  var defaultVis = getDefaultVisForStretchTarget(targetName);
+  var palette = defaultVis.palette || CHANGE_VIS.palette;
+
+  var lowerPct = parseNumberOrDefault(stretchLowerPctBox.getValue(), 2);
+  var upperPct = parseNumberOrDefault(stretchUpperPctBox.getValue(), 98);
+
+  statusLabel.setValue(
+    'Calculating viewport stretch...\n\n' +
+    'Target: ' + targetName + '\n' +
+    'Visible map window only\n' +
+    'Percentiles: ' + lowerPct + ' / ' + upperPct
+  );
+
+  var pctDict = target.image.reduceRegion({
+    reducer: ee.Reducer.percentile([
+      lowerPct,
+      upperPct
+    ]),
+    geometry: viewportGeometry,
+    scale: 30,
+    maxPixels: 1e13,
+    bestEffort: true,
+    tileScale: 4
+  });
+
+  pctDict.evaluate(function(result) {
+    if (!result) {
+      statusLabel.setValue(
+        'Viewport stretch failed: Earth Engine did not return percentile values.'
+      );
+      return;
+    }
+
+    var lowValue = getClientValueFromPercentileResult(
+      result,
+      lowerPct,
+      0
+    );
+
+    var highValue = getClientValueFromPercentileResult(
+      result,
+      upperPct,
+      1
+    );
+
+    var stretchVis = makeSafeStretchVis(
+      lowValue,
+      highValue,
+      palette
+    );
+
+    if (!stretchVis) {
+      statusLabel.setValue(
+        'Viewport stretch failed: invalid percentile values returned.'
+      );
+      return;
+    }
+
+    target.layer.setEeObject(target.image);
+    target.layer.setVisParams(stretchVis);
+    target.layer.setName(
+      target.name + ' | viewport stretch'
+    );
+    target.layer.setShown(true);
+
+    statusLabel.setValue(
+      'Viewport stretch applied.\n\n' +
+      'Target layer: ' + targetName + '\n' +
+      'Stretch region: current visible map window\n' +
+      'Lower percentile: ' + lowerPct + '\n' +
+      'Upper percentile: ' + upperPct + '\n' +
+      'Display min: ' + stretchVis.min.toFixed(6) + '\n' +
+      'Display max: ' + stretchVis.max.toFixed(6) + '\n\n' +
+      'This changed display only; raw pixel values, masks, statistics, and exports were not modified.'
+    );
+  });
+}
+
+
+// -----------------------------------------------------
+// PART 4E-04 — AUTO STRETCH CHANGE LAYER
+// -----------------------------------------------------
+
+function autoStretchChangeLayer() {
+  readControlValues();
+  if (!requireFreshScenesForAnalysis()) return;
+
+
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'Auto Change Stretch blocked: draw AOI first.'
+    );
+    return;
+  }
+
+  if (!p1Scene || !p2Scene) {
+    statusLabel.setValue(
+      'Auto Change Stretch blocked: build P1 and P2 scenes first.'
+    );
+    return;
+  }
+
+  if (!canCompareProducts()) {
+    statusLabel.setValue(
+      'Auto Change Stretch blocked:\n\n' +
+      'P1 and P2 must use the same sensor and same comparable product.\n\n' +
+      getSceneSummaryText()
+    );
+    return;
+  }
+
+  var changeImage = buildChangeImageFromScenes(
+    p1Scene,
+    p2Scene,
+    p1Product,
+    changeMode
+  ).clip(activeRoi);
+
+  var stretchGeometry = getViewportGeometry();
+  var scale = p1Scene.scale || 10;
+
+  statusLabel.setValue(
+    'Auto-stretching change layer...\n\n' +
+    'Target: Change layer\n' +
+    'Region: current visible map window\n' +
+    'Product: ' + p1Product
+  );
+
+  var rangeDict = getChangeRangeDictionary(
+    changeImage,
+    stretchGeometry,
+    scale
+  );
+
+  var pctDict = changeImage.select('change').reduceRegion({
+    reducer: ee.Reducer.percentile([1, 99]),
+    geometry: stretchGeometry,
+    scale: scale,
+    maxPixels: 1e13,
+    bestEffort: true,
+    tileScale: 4
+  });
+
+  var combined = ee.Dictionary(rangeDict).combine(ee.Dictionary(pctDict));
+
+  combined.evaluate(function(result) {
+    if (!result) {
+      statusLabel.setValue(
+        'Auto Change Stretch failed: Earth Engine did not return statistics.'
+      );
+      return;
+    }
+
+    var keys = Object.keys(result);
+
+    var minVal = Number(result.change_min || 0);
+    var maxVal = Number(result.change_max || 0);
+    var stdVal = Number(result.change_stdDev || 0);
+
+    var lowValue = getClientValueFromPercentileResult(
+      result,
+      1,
+      0
+    );
+
+    var highValue = getClientValueFromPercentileResult(
+      result,
+      99,
+      1
+    );
+
+    var range = Math.abs(maxVal - minVal);
+
+    if (!isFinite(range) || range < 0.000001 || Math.abs(stdVal) < 0.000001) {
+      var sameYearNote = '';
+
+      if (isAlosSameYearComparison()) {
+        sameYearNote =
+          '\n\nALOS SAME-YEAR WARNING:\n' +
+          'You are comparing ALOS ' + p1Year + ' to ALOS ' + p2Year + '.\n' +
+          'ALOS is annual, so month controls are ignored.\n' +
+          'Use different years to generate meaningful ALOS change.';
+      }
+
+      statusLabel.setValue(
+        'AUTO CHANGE STRETCH WARNING\n\n' +
+        'The change image has near-zero dynamic range in the current viewport.\n\n' +
+        'Min: ' + minVal + '\n' +
+        'Max: ' + maxVal + '\n' +
+        'StdDev: ' + stdVal + '\n\n' +
+        'Stretch cannot reveal meaningful change when the change values are effectively constant.' +
+        sameYearNote
+      );
+      return;
+    }
+
+    var stretchVis = makeSafeStretchVis(
+      lowValue,
+      highValue,
+      CHANGE_VIS.palette
+    );
+
+    if (!stretchVis) {
+      statusLabel.setValue(
+        'Auto Change Stretch failed: invalid display min/max returned.'
+      );
+      return;
+    }
+
+    layerChange.setEeObject(changeImage);
+    layerChange.setVisParams(stretchVis);
+    layerChange.setName(
+      'Change | ' + p1Product + ' | auto viewport stretch'
+    );
+    layerChange.setShown(true);
+    
+    revBSetLegend(stretchVis.min, stretchVis.max, 'Viewport percentile 1–99');
+
+    statusLabel.setValue(
+      'Auto Change Stretch applied.\n\n' +
+      'Region: current visible map window\n' +
+      'Percentile stretch: 1 / 99\n' +
+      'Display min: ' + stretchVis.min.toFixed(6) + '\n' +
+      'Display max: ' + stretchVis.max.toFixed(6) + '\n' +
+      'Observed min: ' + minVal.toFixed(6) + '\n' +
+      'Observed max: ' + maxVal.toFixed(6) + '\n' +
+      'Observed stdDev: ' + stdVal.toFixed(6) + '\n\n' +
+      'This changed display only; mask statistics and exports were not modified.'
+    );
+  });
+}
+
+
+// -----------------------------------------------------
+// PART 4E-05 — AUTO MASK GUIDANCE
+// -----------------------------------------------------
+
+function explainMaskAutogain() {
+  readControlValues();
+
+  var message =
+    'MASK AUTOGAIN GUIDANCE\n\n' +
+
+    'For High Percentile mask:\n' +
+    '- 95 = only strongest positive-change pixels\n' +
+    '- 90 = strong positive-change pixels\n' +
+    '- 80 = broader positive-change class\n' +
+    '- 60 = very broad positive-change class\n\n' +
+
+    'For Low Percentile mask:\n' +
+    '- 5 = strongest negative-change pixels\n' +
+    '- 10 = strong negative-change pixels\n' +
+    '- 20 = broader negative-change class\n\n' +
+
+    'For Manual Range:\n' +
+    '- Use after reading the diagnostic threshold/stat values.\n' +
+    '- Good for isolating a known return range.\n\n' +
+
+    'Important ALOS note:\n' +
+    'ALOS is annual. If P1 and P2 use the same year, the change image may be near zero everywhere, causing the mask to become empty or solid.\n\n' +
+
+    'Recommended ALOS change test:\n' +
+    'P1 = ALOS HH, 2015\n' +
+    'P2 = ALOS HH, 2020\n' +
+    'Mask Mode = High Percentile\n' +
+    'Mask Percentile = 90 or 95\n';
+
+  statusLabel.setValue(message);
+}
+
+
+// -----------------------------------------------------
+// PART 4E-06 — UI ATTACHMENT
+// -----------------------------------------------------
+
+advancedPanel.add(ui.Label({
+  value: 'Viewport Stretch / Autogain Tools',
+  style: {
+    fontWeight: 'bold',
+    margin: '12px 0 4px 0'
+  }
+}));
+
+advancedPanel.add(ui.Label({
+  value:
+    'Viewport tools use the currently visible map window. Zoom to the feature/area of interest first, then apply viewport stretch.',
+  style: {
+    fontSize: '11px',
+    color: '#555',
+    whiteSpace: 'pre-wrap'
+  }
+}));
+
+advancedPanel.add(ui.Button({
+  label: 'Apply Viewport Stretch to Selected Layer',
+  onClick: applyViewportStretchToSelectedLayer,
+  style: {
+    stretch: 'horizontal'
+  }
+}));
+
+advancedPanel.add(ui.Button({
+  label: 'Auto Stretch Change Layer from Viewport',
+  onClick: autoStretchChangeLayer,
+  style: {
+    stretch: 'horizontal'
+  }
+}));
+
+advancedPanel.add(ui.Button({
+  label: 'Explain Mask Autogain / Threshold Choice',
+  onClick: explainMaskAutogain,
+  style: {
+    stretch: 'horizontal'
+  }
+}));
+
+print('Part 4E loaded: viewport stretch and change autogain tools attached.');
+
+// =====================================================
+// MODULE 24 — PART 4F CHANGE DISTRIBUTION + MANUAL THRESHOLD GUIDE
+// v0.8.2
+//
+// Purpose:
+// - Adds change-value distribution statistics.
+// - Adds percentile ladder for manual threshold tuning.
+// - Adds suggested manual mask ranges.
+// - Adds a new local Build Change / Mask + Stats function.
+// - Display/statistics only; does not change raw radar math.
+// =====================================================
+
+
+// -----------------------------------------------------
+// PART 4F-01 — DISTRIBUTION STAT HELPERS
+// -----------------------------------------------------
+
+var CHANGE_DISTRIBUTION_PERCENTILES = [
+  1, 5, 10, 25, 50, 75, 90, 95, 99
+];
+
+function calculateChangeDistributionStats(changeImage, zoneGeometry, scale) {
+  var reducer = ee.Reducer.minMax()
+    .combine({
+      reducer2: ee.Reducer.mean(),
+      sharedInputs: true
+    })
+    .combine({
+      reducer2: ee.Reducer.stdDev(),
+      sharedInputs: true
+    })
+    .combine({
+      reducer2: ee.Reducer.percentile(CHANGE_DISTRIBUTION_PERCENTILES),
+      sharedInputs: true
+    });
+
+  return ee.Dictionary(
+    changeImage.select('change').reduceRegion({
+      reducer: reducer,
+      geometry: zoneGeometry,
+      scale: scale,
+      maxPixels: 1e13,
+      bestEffort: true,
+      tileScale: 4
+    })
+  );
+}
+
+function getClientStat(result, keyName, fallbackValue) {
+  if (!result) return fallbackValue;
+  if (result[keyName] === undefined || result[keyName] === null) return fallbackValue;
+  return Number(result[keyName]);
+}
+
+function getClientPercentileStat(result, percentileValue, fallbackValue) {
+  if (!result) return fallbackValue;
+
+  var keys = Object.keys(result);
+  var targetText = '_p' + String(percentileValue);
+
+  for (var i = 0; i < keys.length; i++) {
+    if (keys[i].indexOf(targetText) !== -1) {
+      return Number(result[keys[i]]);
+    }
+  }
+
+  return fallbackValue;
+}
+
+function fmtStat(value, decimals) {
+  var n = Number(value);
+  if (!isFinite(n)) return 'N/A';
+  return n.toFixed(decimals);
+}
+
+
+// -----------------------------------------------------
+// PART 4F-02 — MANUAL RANGE GUIDE TEXT
+// -----------------------------------------------------
+
+function buildManualRangeGuideText(stats) {
+  var minVal = getClientStat(stats, 'change_min', 0);
+  var maxVal = getClientStat(stats, 'change_max', 0);
+  var meanVal = getClientStat(stats, 'change_mean', 0);
+  var stdVal = getClientStat(stats, 'change_stdDev', 0);
+
+  var p1 = getClientPercentileStat(stats, 1, minVal);
+  var p5 = getClientPercentileStat(stats, 5, minVal);
+  var p10 = getClientPercentileStat(stats, 10, minVal);
+  var p25 = getClientPercentileStat(stats, 25, meanVal);
+  var p50 = getClientPercentileStat(stats, 50, meanVal);
+  var p75 = getClientPercentileStat(stats, 75, meanVal);
+  var p90 = getClientPercentileStat(stats, 90, maxVal);
+  var p95 = getClientPercentileStat(stats, 95, maxVal);
+  var p99 = getClientPercentileStat(stats, 99, maxVal);
+
+  var text =
+    'CHANGE VALUE DISTRIBUTION\n\n' +
+    'Min:   ' + fmtStat(minVal, 6) + '\n' +
+    'P1:    ' + fmtStat(p1, 6) + '\n' +
+    'P5:    ' + fmtStat(p5, 6) + '\n' +
+    'P10:   ' + fmtStat(p10, 6) + '\n' +
+    'P25:   ' + fmtStat(p25, 6) + '\n' +
+    'P50:   ' + fmtStat(p50, 6) + '  Median\n' +
+    'P75:   ' + fmtStat(p75, 6) + '\n' +
+    'P90:   ' + fmtStat(p90, 6) + '\n' +
+    'P95:   ' + fmtStat(p95, 6) + '\n' +
+    'P99:   ' + fmtStat(p99, 6) + '\n' +
+    'Max:   ' + fmtStat(maxVal, 6) + '\n' +
+    'Mean:  ' + fmtStat(meanVal, 6) + '\n' +
+    'StdDev:' + fmtStat(stdVal, 6) + '\n\n' +
+
+    'SUGGESTED MANUAL RANGE PRESETS\n\n' +
+
+    'High-confidence increase:\n' +
+    'Manual Min = P95 = ' + fmtStat(p95, 6) + '\n' +
+    'Manual Max = Max = ' + fmtStat(maxVal, 6) + '\n\n' +
+
+    'Moderate increase:\n' +
+    'Manual Min = P90 = ' + fmtStat(p90, 6) + '\n' +
+    'Manual Max = P99 = ' + fmtStat(p99, 6) + '\n\n' +
+
+    'Broad increase:\n' +
+    'Manual Min = P75 = ' + fmtStat(p75, 6) + '\n' +
+    'Manual Max = Max = ' + fmtStat(maxVal, 6) + '\n\n' +
+
+    'High-confidence decrease:\n' +
+    'Manual Min = Min = ' + fmtStat(minVal, 6) + '\n' +
+    'Manual Max = P5 = ' + fmtStat(p5, 6) + '\n\n' +
+
+    'Moderate decrease:\n' +
+    'Manual Min = P1 = ' + fmtStat(p1, 6) + '\n' +
+    'Manual Max = P10 = ' + fmtStat(p10, 6) + '\n\n' +
+
+    'Middle / stable-value band:\n' +
+    'Manual Min = P25 = ' + fmtStat(p25, 6) + '\n' +
+    'Manual Max = P75 = ' + fmtStat(p75, 6) + '\n\n';
+
+  if (Math.abs(stdVal) < 0.000001 || Math.abs(maxVal - minVal) < 0.000001) {
+    text +=
+      'WARNING:\n' +
+      'This change image has near-zero dynamic range. Manual thresholds will not be useful.\n' +
+      'For ALOS, this usually means P1 and P2 are the same annual year.\n\n';
+  }
+
+  return text;
+}
+
+
+// -----------------------------------------------------
+// PART 4F-03 — THRESHOLD GUIDE DROPDOWN ACTION
+// -----------------------------------------------------
+
+function showThresholdGuideForCurrentChange(mode) {
+  readControlValues();
+  if (!requireFreshScenesForAnalysis()) return;
+
+
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'Threshold guide blocked: draw AOI first.'
+    );
+    return;
+  }
+
+  if (!p1Scene || !p2Scene) {
+    statusLabel.setValue(
+      'Threshold guide blocked: build P1 and P2 radar scenes first.'
+    );
+    return;
+  }
+
+  if (!canCompareProducts()) {
+    statusLabel.setValue(
+      'Threshold guide blocked:\n\n' +
+      'P1 and P2 must use the same sensor and same comparable product.\n\n' +
+      getSceneSummaryText()
+    );
+    return;
+  }
+
+  var zoneGeometry = getZoneForMasking();
+  var zoneName = getZoneNameClient();
+  var scale = p1Scene.scale || 10;
+
+  var changeImage = buildChangeImageFromScenes(
+    p1Scene,
+    p2Scene,
+    p1Product,
+    changeMode
+  ).clip(activeRoi);
+
+  statusLabel.setValue(
+    'Calculating threshold guide...\n\n' +
+    'Guide mode: ' + mode + '\n' +
+    'Zone: ' + zoneName + '\n' +
+    'Product: ' + p1Product
+  );
+
+  var distributionDict = calculateChangeDistributionStats(
+    changeImage,
+    zoneGeometry,
+    scale
+  );
+
+  distributionDict.evaluate(function(stats) {
+    if (!stats) {
+      statusLabel.setValue(
+        'Threshold guide failed: Earth Engine did not return distribution statistics.'
+      );
+      return;
+    }
+
+    if (mode === 'Show Change Distribution') {
+      statusLabel.setValue(
+
+//Section 15//
+
+        'THRESHOLD GUIDE — CHANGE DISTRIBUTION\n\n' +
+        'Zone: ' + zoneName + '\n' +
+        'Product: ' + p1Product + '\n' +
+        'Change mode: ' + changeMode + '\n\n' +
+        buildManualRangeGuideText(stats)
+      );
+      return;
+    }
+
+    if (mode === 'Suggest Manual Ranges') {
+      statusLabel.setValue(
+        'THRESHOLD GUIDE — SUGGESTED MANUAL RANGES\n\n' +
+        'Zone: ' + zoneName + '\n' +
+        'Product: ' + p1Product + '\n\n' +
+        buildManualRangeGuideText(stats)
+      );
+      return;
+    }
+
+    if (mode === 'Explain Positive Change') {
+      statusLabel.setValue(
+        'POSITIVE CHANGE GUIDE\n\n' +
+        'Positive change means P2 is greater than P1.\n\n' +
+        'Use positive manual ranges when you want areas where radar return increased.\n\n' +
+        buildManualRangeGuideText(stats)
+      );
+      return;
+    }
+
+    if (mode === 'Explain Negative Change') {
+      statusLabel.setValue(
+        'NEGATIVE CHANGE GUIDE\n\n' +
+        'Negative change means P2 is less than P1.\n\n' +
+        'Use negative manual ranges when you want areas where radar return decreased.\n\n' +
+        buildManualRangeGuideText(stats)
+      );
+      return;
+    }
+
+    if (mode === 'Explain Stable / No Change') {
+      statusLabel.setValue(
+        'STABLE / NO-CHANGE GUIDE\n\n' +
+        'Stable areas are near the center of the distribution, often near zero in Difference mode.\n\n' +
+        'Use a narrow range around zero or the middle percentile band.\n\n' +
+        buildManualRangeGuideText(stats)
+      );
+      return;
+    }
+
+    statusLabel.setValue(
+      buildManualRangeGuideText(stats)
+    );
+  });
+}
+
+
+// -----------------------------------------------------
+// PART 4F-04 — BUILD CHANGE / MASK WITH DISTRIBUTION
+// -----------------------------------------------------
+
+function buildChangeMaskLayerWithDistribution() {
+  readControlValues();
+  if (!requireFreshScenesForAnalysis()) return;
+  updateModeLabel();
+
+  if (!activeRoi) {
+    statusLabel.setValue(
+      'Draw AOI before building change/mask layers.'
+    );
+    return;
+  }
+
+  if (!p1Scene || !p2Scene) {
+    statusLabel.setValue(
+      'Build P1 and P2 radar scenes before building change/mask layers.'
+    );
+    return;
+  }
+
+  if (!canCompareProducts()) {
+    statusLabel.setValue(
+      'Change/mask tools require P1 and P2 to use the same sensor and same comparable product.\n\n' +
+      'Current scene setup:\n' +
+      getSceneSummaryText()
+    );
+    return;
+  }
+
+  if (p1Product === 'Radar RGB Composite' || p2Product === 'Radar RGB Composite') {
+    statusLabel.setValue(
+      'Change/mask blocked:\n\n' +
+      'Radar RGB Composite is a visual product and should not be used for single-band threshold masking.\n\n' +
+      'Use HH, HV, VV, VH, or ratio products instead.'
+    );
+    return;
+  }
+
+  var zoneGeometry = getZoneForMasking();
+
+  if (!zoneGeometry) {
+    statusLabel.setValue(
+      'No valid AOI or sampleZone exists for mask/stat extraction.'
+    );
+    return;
+  }
+
+  var zoneName = getZoneNameClient();
+  var scale = p1Scene.scale || 10;
+
+  statusLabel.setValue(
+    'Building change/mask layer with distribution statistics...\n\n' +
+    'Threshold/stat zone: ' + zoneName + '\n' +
+    'Product: ' + p1Product + '\n' +
+    'Change mode: ' + changeMode + '\n' +
+    'Mask mode: ' + maskMode
+  );
+
+  var changeImage = buildChangeImageFromScenes(
+    p1Scene,
+    p2Scene,
+    p1Product,
+    changeMode
+  ).clip(activeRoi);
+
+  var maskResult = buildMaskFromChange(
+    changeImage,
+    zoneGeometry,
+    maskMode,
+    maskPercentile,
+    manualMin,
+    manualMax,
+    scale
+  );
+
+  var maskImage = maskResult.mask;
+
+  var statsDict = calculateMaskStats(
+    maskImage,
+    zoneGeometry,
+    scale
+  );
+
+  var overlapDict = buildOverlapDictionary(
+    zoneGeometry,
+    activeRoi
+  );
+
+  var distributionDict = calculateChangeDistributionStats(
+    changeImage,
+    zoneGeometry,
+    scale
+  );
+
+  var diagnosticDict = ee.Dictionary({
+    valid_pixels_in_threshold_zone: maskResult.validCount,
+    threshold_value: maskResult.threshold
+  })
+    .combine(statsDict)
+    .combine(overlapDict)
+    .combine(distributionDict);
+
+  layerChange.setEeObject(changeImage);
+  layerChange.setVisParams(
+    changeMode === 'Percent Change' ? PERCENT_CHANGE_VIS : CHANGE_VIS
+  );
+  layerChange.setName(
+    'Change | ' + p1Product + ' | ' + changeMode
+  );
+  layerChange.setOpacity(1.0);
+  layerChange.setShown(true);
+
+  layerMask.setEeObject(maskImage);
+  layerMask.setVisParams(MASK_VIS);
+  layerMask.setName(
+    'Mask | ' + maskMode + ' | ' + zoneName
+  );
+  layerMask.setOpacity(0.90);
+  layerMask.setShown(true);
+
+  revBRefreshInsights(changeImage, zoneGeometry, scale, maskResult);
+
+  diagnosticDict.evaluate(function(result) {
+    if (!result) {
+      statusLabel.setValue(
+        'Change/mask layer attempted, but diagnostics did not return.'
+      );
+      return;
+    }
+
+    var validPixels = Number(result.valid_pixels_in_threshold_zone || 0);
+    var threshold = Number(result.threshold_value || 0);
+
+    var totalAcres = Number(result.total_area_acres || 0);
+    var maskedAcres = Number(result.masked_area_acres || 0);
+    var maskedPercent = Number(result.masked_percent || 0);
+    var maskedPixelCount = Number(result.masked_pixel_count || 0);
+
+    var overlapPercent = Number(result.overlap_percent || 0);
+
+    var distText = buildManualRangeGuideText(result);
+
+    var message =
+      'DIAGNOSTIC RESULT — CHANGE / MASK + DISTRIBUTION\n\n' +
+
+      'Scene context:\n' +
+      getSceneSummaryText() + '\n\n' +
+
+      'Product: ' + p1Product + '\n' +
+      'Change mode: ' + changeMode + '\n' +
+      'Mask mode: ' + maskMode + '\n' +
+      'Threshold/stat zone: ' + zoneName + '\n\n' +
+
+      'Overlap check:\n' +
+      zoneName + ' overlap with AOI: ' + fmtStat(overlapPercent, 2) + '%\n\n' +
+
+      'Threshold result:\n' +
+      'Valid change pixels in ' + zoneName + ': ' + validPixels + '\n' +
+      'Selected threshold value: ' + fmtStat(threshold, 6) + '\n\n' +
+
+      'Area / pixel statistics:\n' +
+      zoneName + ' area: ' + fmtStat(totalAcres, 3) + ' acres\n' +
+      'Masked area: ' + fmtStat(maskedAcres, 3) + ' acres\n' +
+      'Masked percent of ' + zoneName + ': ' + fmtStat(maskedPercent, 2) + '%\n' +
+      'Masked pixel count: ' + maskedPixelCount + '\n\n' +
+
+      distText;
+
+    if (validPixels === 0) {
+      message +=
+        'STATUS: WARNING\n' +
+        'No valid change pixels were found in the threshold/stat zone.';
+    } else if (maskedPixelCount === 0) {
+      message +=
+        'STATUS: VALID CHANGE IMAGE, EMPTY MASK\n' +
+        'The change image has valid pixels, but no pixels passed the selected mask rule.';
+    } else {
+      message +=
+        'STATUS: PASS\n' +
+        'Change/mask/stat workflow completed successfully.';
+    }
+
+    statusLabel.setValue(message);
+  });
+}
+
+print('Part 4F loaded: change distribution stats and manual threshold guide attached.');
+
+// =====================================================
+// REVISION A — COMPACT MAP QUICK ACTIONS
+// =====================================================
+var revisionAQuickPanel = ui.Panel({
+  widgets: [
+    ui.Button({label: 'Build P1 / P2', onClick: buildSelectedScenes,
+      style: {stretch: 'horizontal'}}),
+    ui.Button({label: 'Change + Mask + Stats',
+      onClick: buildChangeMaskLayerWithDistribution,
+      style: {stretch: 'horizontal'}})
+  ],
+  style: {position: 'bottom-right', width: '184px', padding: '5px'}
+});
+Map.add(revisionAQuickPanel);
+
+// Contextual help is presented as opt-in text, not a native hover delay.
+// GEE Code Editor UI does not expose a documented delayed pointer-hover
+// event for ui.Button/ui.Select; retain 1.5-second hover as a backlog item.
+var revisionAHelpPanel = ui.Panel({style: {shown: false, padding: '6px'}});
+var revisionAHelpToggle = ui.Button({label: 'Show Tool Explanations',
+  onClick: function() {
+    var shown = !revisionAHelpPanel.style().get('shown');
+    revisionAHelpPanel.style().set('shown', shown);
+    revisionAHelpToggle.setLabel(shown ? 'Hide Tool Explanations' : 'Show Tool Explanations');
+  }, style: {stretch: 'horizontal'}});
+panel.add(revisionAHelpToggle);
+panel.add(revisionAHelpPanel);
+revisionAHelpPanel.add(ui.Label('AOI: search and clip boundary for radar imagery.'));
+revisionAHelpPanel.add(ui.Label('sampleZone: optional local mask/statistical extraction area.'));
+revisionAHelpPanel.add(ui.Label('P1/P2 Build: refreshes images after settings change.'));
+revisionAHelpPanel.add(ui.Label('Change + Mask + Stats: compares matching products and applies thresholds.'));
+revisionAHelpPanel.add(ui.Label('Percent Change: computed in linear radar power, not directly from negative dB values.'));
+revisionAHelpPanel.add(ui.Label('High Percentile 80: top approximately 20%; Low Percentile 80: bottom approximately 20%.'));
+revisionAHelpPanel.add(ui.Label('Manual Range: selects change values between entered min and max.'));
+revisionAHelpPanel.add(ui.Label('Speckle smoothing: spatial 30 m median; can suppress small targets.'));
+revisionAHelpPanel.add(ui.Label('Export: tasks need manual execution in the Earth Engine Tasks panel.'));
+print('Revision A loaded — baseline retained; critical numerical and stale-scene guards enabled.');
+
+
+// =====================================================
+// REVISION B — INTERPRETABILITY WORKSPACE
+// DEF-UX-01/02/03, ENH-STAT-01, ENH-UX-01/02
+// =====================================================
+
+// Deliberately separated from original scene construction and exports.
+// Interpretive display stretches do not modify native analytical pixels.
+var revBAnalysisToken = 0;
+var revBPanelShown = true;
+var revBPanel = ui.Panel({style: {shown: true, width: '365px', padding: '7px'}});
+var revBTitle = ui.Label('REV B | Change Interpretation',
+  {fontWeight: 'bold', fontSize: '14px'});
+revBPanel.add(revBTitle);
+var revBContext = ui.Label('Build Change + Mask + Stats to populate measured values.',
+  {whiteSpace: 'pre-wrap', fontSize: '11px'});
+revBPanel.add(revBContext);
+
+// A 5-stop signed diverging display; negative = blue, zero = white, positive = red.
+var REV_B_DIVERGING = ['0000ff', '80caff', 'ffffff', 'ff9090', 'ff0000'];
+var revBLegendCaption = ui.Label('Blue: negative | White: zero | Red: positive',
+  {fontSize: '11px'});
+revBPanel.add(revBLegendCaption);
+var revBColors = ui.Panel({layout: ui.Panel.Layout.flow('horizontal')});
+REV_B_DIVERGING.forEach(function(hex) {
+  revBColors.add(ui.Label(' ', {backgroundColor: '#' + hex, width: '59px',
+    height: '13px', margin: '0', padding: '0'}));
+});
+revBPanel.add(revBColors);
+var revBLegendNumbers = ui.Label('−5                    0                     +5 dB',
+  {fontSize: '11px'});
+revBPanel.add(revBLegendNumbers);
+var revBStatistics = ui.Label('Statistics: not computed',
+  {fontSize: '11px', whiteSpace: 'pre-wrap'});
+revBPanel.add(revBStatistics);
+var revBBands = ui.Label('Threshold brackets: not computed',
+  {fontSize: '11px', whiteSpace: 'pre-wrap'});
+revBPanel.add(revBBands);
+var revBHistogramHolder = ui.Panel({style: {shown: true}});
+revBPanel.add(revBHistogramHolder);
+var revBHistogramShown = true;
+var revBHistogramToggle = ui.Button({label: 'Hide Histogram', onClick: function() {
+  revBHistogramShown = !revBHistogramShown;
+  revBHistogramHolder.style().set('shown', revBHistogramShown);
+  revBHistogramToggle.setLabel(revBHistogramShown ? 'Hide Histogram' : 'Show Histogram');
+}, style: {stretch: 'horizontal'}});
+revBPanel.add(revBHistogramToggle);
+var revBDynamicStretch = ui.Checkbox({
+  label: 'Auto symmetric change display (P1/P99)', value: true,
+  onChange: function() { revBContext.setValue('Rebuild Change + Mask + Stats to apply display choice.'); }
+});
+revBPanel.add(revBDynamicStretch);
+revBPanel.add(ui.Label('Legend/SD statistics: sampleZone if drawn, otherwise AOI. The histogram estimates image-pixel frequency at analysis scale. SD limits describe the observed distribution, not statistical significance.',
+  {fontSize: '10px', color: '#555', whiteSpace: 'pre-wrap'}));
+
+var revBToggle = ui.Button({
+  label: 'Hide Change Interpretation',
+  onClick: function() {
+    revBPanelShown = !revBPanelShown;
+    revBPanel.style().set('shown', revBPanelShown);
+    revBToggle.setLabel(
+      revBPanelShown
+        ? 'Hide Change Interpretation'
+        : 'Show Change Interpretation'
+    );
+  },
+  style: {stretch: 'horizontal'}
+});
+
+// A floating panel avoids adding more scrolling to the left control sidebar.
+var revBMapDock = ui.Panel({
+  widgets: [revBToggle, revBPanel],
+  style: {position: 'bottom-left', width: '382px', padding: '4px'}
+});
+Map.add(revBMapDock);
+
+function revBUnit() {
+  if (changeMode === 'Percent Change') return '%';
+  return p1Product === 'HH/HV Raw Ratio' ? 'ratio units' : 'dB';
+}
+function revBNumber(v) {
+  return isFinite(Number(v)) ? Number(v).toFixed(3) : 'N/A';
+}
+function revBSetLegend(low, high, provenance) {
+  var amplitude = Math.max(Math.abs(Number(low)), Math.abs(Number(high)), 0.000001);
+  var unit = revBUnit();
+  layerChange.setVisParams({min: -amplitude, max: amplitude, palette: REV_B_DIVERGING});
+  revBLegendNumbers.setValue(
+    '−' + revBNumber(amplitude) + ' ' + unit + '       0       +' +
+    revBNumber(amplitude) + ' ' + unit
+  );
+  revBLegendCaption.setValue('BLUE = P2 < P1 | WHITE = zero | RED = P2 > P1\n' + provenance);
+}
+
+function revBRefreshInsights(changeImage, zone, scale, maskInfo) {
+  var token = ++revBAnalysisToken;
+  var image = changeImage.select('change');
+  var summary = calculateChangeDistributionStats(image, zone, scale);
+  revBContext.setValue('Computing distribution in ' + getZoneNameClient() +
+    ' | ' + p1Product + ' | ' + changeMode + ' (' + revBUnit() + ')');
+  revBHistogramHolder.clear();
+  // ui.Chart.image.histogram renders distribution without exporting a CSV.
+  // No histogram sampling is attempted if no valid values are returned.
+  summary.evaluate(function(r) {
+    if (token !== revBAnalysisToken) return;
+    if (!r || r.change_min === null || r.change_max === null) {
+      revBStatistics.setValue('No valid change pixels in analysis zone.');
+      revBBands.setValue('No valid thresholds.');
+      return;
+    }
+    var mu = Number(r.change_mean), sd = Number(r.change_stdDev);
+    var min = Number(r.change_min), max = Number(r.change_max);
+    var p01 = getClientPercentileStat(r, 1, min);
+    var p99 = getClientPercentileStat(r, 99, max);
+    var k = stdFactor;
+    var lo = mu - k * sd, hi = mu + k * sd;
+    var unit = revBUnit();
+    revBStatistics.setValue(
+      'Zone: ' + getZoneNameClient() + ' | ' + p1Product + ' | ' + changeMode + ' (' + unit + ')\n' +
+      'Min ' + revBNumber(min) + ' | Max ' + revBNumber(max) + '\n' +
+      'Mean ' + revBNumber(mu) + ' | Median ' + revBNumber(getClientPercentileStat(r,50,mu)) +
+      ' | SD ' + revBNumber(sd) + '\n' +
+      'P1 ' + revBNumber(p01) + ' | P5 ' + revBNumber(getClientPercentileStat(r,5,min)) +
+      ' | P25 ' + revBNumber(getClientPercentileStat(r,25,mu)) + '\n' +
+      'P75 ' + revBNumber(getClientPercentileStat(r,75,mu)) +
+      ' | P95 ' + revBNumber(getClientPercentileStat(r,95,max)) +
+      ' | P99 ' + revBNumber(p99)
+    );
+    var bracketText = '−1 SD ' + revBNumber(mu-sd) + ' | Mean ' + revBNumber(mu) +
+      ' | +1 SD ' + revBNumber(mu+sd) + '\n' +
+      'Current ±' + k.toFixed(1) + ' SD: [' + revBNumber(lo) + ', ' + revBNumber(hi) + ']\n' +
+      'Mask: ' + maskMode + ' | threshold N/A';
+    // The threshold is server-side: retrieve it independently to label the active bracket.
+    if (maskInfo && maskInfo.threshold) {
+      ee.Number(maskInfo.threshold).evaluate(function(t) {
+        if (token === revBAnalysisToken) revBBands.setValue(
+          bracketText.replace(/threshold N\/A$/, 'threshold ' + revBNumber(t) + ' ' + unit));
+      });
+    } else revBBands.setValue(bracketText);
+    if (revBDynamicStretch.getValue()) {
+      revBSetLegend(p01, p99, 'Symmetric display based on P1/P99');
+    } else {
+      var fixed = changeMode === 'Percent Change' ? 100 : 5;
+      revBSetLegend(-fixed, fixed, 'Fixed display range');
+    }
+    if (sd < 1e-9) {
+      revBContext.setValue('Warning: nearly constant change values; strong colors or percentile masks may be misleading.');
+      return;
+    }
+    revBHistogramHolder.add(ui.Chart.image.histogram({
+      image: image, region: zone, scale: scale, maxBuckets: 64, maxPixels: 1e7
+    }).setOptions({
+      title: 'Change histogram (' + unit + ')',
+      legend: {position: 'none'},
+      hAxis: {title: 'P2 − P1 (' + unit + ')'},
+      vAxis: {title: 'Pixel frequency'},
+      colors: ['#637c9a'], width: 338, height: 235
+    }));
+    revBContext.setValue('Histogram and statistics ready. Blue = decrease; red = increase.');
+  });
+}
+print('Revision B Candidate: signed legend, histogram, zone statistics and SD masking loaded.');
+
+
+ // =====================================================
+ // MODULE 25 — PINPOINT COORDINATE REGISTRY v1.0
+ // APPEND TO THE VERY END of Exotic Radar Mask Explorer.
+ // Uses existing globals: Map, panel. No AOI/sampleZone changes.
+ // Coordinates: WGS84 decimal degrees (EPSG:4326).
+ // =====================================================
+ var pin25Records = [];
+ var pin25NextId = 1;
+ var pin25Armed = false;
+ var pin25Folder = 'GEE_Exports';
+
+ var pin25Layer = ui.Map.Layer(
+   ee.Image(0).updateMask(ee.Image(0)), {}, 'Saved Pinpoints', true
+ );
+ Map.layers().add(pin25Layer);
+
+ var pin25Panel = ui.Panel({style: {padding: '8px', margin: '8px 0'}});
+ panel.add(pin25Panel);
+ pin25Panel.add(ui.Label('25 | Pinpoint Coordinate Registry',
+   {fontSize: '14px', fontWeight: 'bold', color: '#24477c'}));
+ pin25Panel.add(ui.Label(
+   'Turn placement ON, then click the map. Each point is stored in this session. ' +
+   'Export CSV or KML to retain it in Google Drive.',
+   {fontSize: '11px', color: '#555', whiteSpace: 'pre-wrap'}));
+
+ var pin25NameBox = ui.Textbox({
+   placeholder: 'Optional point label (e.g., Anomaly A)', value: '',
+   style: {stretch: 'horizontal'}
+ });
+ pin25Panel.add(ui.Label('Next point name'));
+ pin25Panel.add(pin25NameBox);
+
+ var pin25Toggle = ui.Button({label: 'START placing pinpoints',
+   style: {stretch: 'horizontal'}, onClick: function() {
+     pin25Armed = !pin25Armed;
+     pin25Toggle.setLabel(pin25Armed ? 'STOP placing pinpoints' : 'START placing pinpoints');
+     pin25Message.setValue(pin25Armed ?
+       'Placement ON: click a map location. Exit polygon/rectangle drawing first (Esc).' :
+       'Placement OFF: map clicks will not add points.');
+   }
+ });
+ pin25Panel.add(pin25Toggle);
+ var pin25Message = ui.Label('Placement OFF.',
+   {fontSize: '11px', color: '#444', whiteSpace: 'pre-wrap'});
+ pin25Panel.add(pin25Message);
+
+ var pin25List = ui.Panel({style: {stretch: 'horizontal'}});
+ pin25Panel.add(ui.Label('Saved points in this session', {fontWeight: 'bold'}));
+ pin25Panel.add(pin25List);
+
+ function pin25FeatureCollection() {
+   var features = pin25Records.map(function(p) {
+     return ee.Feature(ee.Geometry.Point([p.longitude, p.latitude]), {
+       point_id: p.point_id, name: p.name,
+       latitude: p.latitude, longitude: p.longitude,
+       recorded_utc: p.recorded_utc, source: 'map_click'
+     });
+   });
+   return ee.FeatureCollection(features);
+ }
+
+ function pin25Refresh() {
+   pin25List.clear();
+   if (!pin25Records.length) {
+     pin25List.add(ui.Label('No points collected yet.',
+       {fontSize: '11px', color: '#666'}));
+     pin25Layer.setEeObject(ee.Image(0).updateMask(ee.Image(0)));
+     return;
+   }
+   pin25Records.forEach(function(p) {
+     pin25List.add(ui.Label(
+       p.point_id + ' | ' + p.name + '\n' +
+       'Lat: ' + p.latitude.toFixed(6) +
+       '   Lon: ' + p.longitude.toFixed(6),
+       {fontSize: '11px', whiteSpace: 'pre-wrap', margin: '3px 0'}));
+   });
+   var styled = pin25FeatureCollection().style({
+     color: 'FFFFFF', fillColor: 'F10000',
+     pointSize: 8, pointShape: 'circle', width: 2
+   });
+   pin25Layer.setEeObject(styled);
+   pin25Layer.setShown(true);
+ }
+
+ Map.onClick(function(coords) {
+   if (!pin25Armed) return;
+   var lat = Number(coords.lat), lon = Number(coords.lon);
+   if (!isFinite(lat) || !isFinite(lon)) return;
+   var id = 'PIN_' + ('0000' + pin25NextId).slice(-4);
+   pin25NextId += 1;
+   var label = pin25NameBox.getValue().replace(/^\s+|\s+$/g, '') || id;
+   pin25Records.push({
+     point_id: id, name: label,
+     latitude: lat, longitude: lon,
+     recorded_utc: new Date().toISOString()
+   });
+   pin25Refresh();
+   pin25Message.setValue('Saved ' + id + ': ' + label +
+     ' | Latitude ' + lat.toFixed(6) +
+     ' | Longitude ' + lon.toFixed(6));
+   pin25NameBox.setValue('');
+ });
+
+ pin25Panel.add(ui.Button({label: 'Undo last pinpoint',
+   style: {stretch: 'horizontal'}, onClick: function() {
+     if (!pin25Records.length) return;
+     var p = pin25Records.pop();
+     pin25Refresh();
+     pin25Message.setValue('Removed ' + p.point_id + ' (session only).');
+   }
+ }));
+ pin25Panel.add(ui.Button({label: 'Clear all pinpoints (session only)',
+   style: {stretch: 'horizontal'}, onClick: function() {
+     pin25Records = [];
+     pin25Refresh();
+     pin25Message.setValue('All session pinpoints cleared. Prior Drive exports are unchanged.');
+   }
+ }));
+
+ pin25Panel.add(ui.Label('Google Drive folder'));
+ var pin25FolderBox = ui.Textbox({value: pin25Folder,
+   style: {stretch: 'horizontal'}});
+ pin25Panel.add(pin25FolderBox);
+
+ function pin25Export(fileFormat) {
+   if (!pin25Records.length) {
+     pin25Message.setValue('Export blocked: place at least one pinpoint.');
+     return;
+   }
+   var folder = pin25FolderBox.getValue().replace(/^\s+|\s+$/g, '') || pin25Folder;
+   var stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '_');
+   var name = 'GEE_Pinpoints_' + stamp + '_' + fileFormat;
+   var config = {
+     collection: pin25FeatureCollection(),
+     description: name, folder: folder,
+     fileNamePrefix: name, fileFormat: fileFormat
+   };
+   if (fileFormat === 'CSV') {
+     config.selectors = ['point_id', 'name', 'latitude', 'longitude', 'recorded_utc', 'source'];
+   }
+   Export.table.toDrive(config);
+   pin25Message.setValue(fileFormat + ' export TASK created for ' +
+     pin25Records.length + ' points. Open Tasks and click RUN.');
+ }
+ pin25Panel.add(ui.Button({label: 'EXPORT pinpoints to Drive — CSV',
+   style: {stretch: 'horizontal'}, onClick: function() { pin25Export('CSV'); }
+ }));
+ pin25Panel.add(ui.Button({label: 'EXPORT pinpoints to Drive — KML',
+   style: {stretch: 'horizontal'}, onClick: function() { pin25Export('KML'); }
+ }));
+
+ pin25Refresh();
+ print('Module 25 loaded: pinpoint registry (placement initially OFF).');
+
+
+
+ // ================================================================
+ // MODULE 26 — CONNECTED SHAPE, CENTROID & TRUE-NORTH REFERENCE v1.0
+ // APPEND AFTER MODULE 25 — Requires pin25Records and pin25Panel.
+ // EPSG:4326; geometry is NOT moved/rotated on export.
+ // ================================================================
+ var pin26Shape = null;
+ var pin26Signature = '';
+ var pin26Layer = ui.Map.Layer(
+   ee.Image(0).updateMask(ee.Image(0)), {}, 'Connected shape', true
+ );
+ Map.layers().add(pin26Layer);
+
+ pin25Panel.add(ui.Label('26 | Connected Shape + Orientation', {
+   fontWeight: 'bold', fontSize: '14px', margin: '12px 0 4px 0'
+ }));
+ pin25Panel.add(ui.Label(
+   'Click points in perimeter order. Build a closed polygon (3+ points), ' +
+   'or an open line (2+ points). The first edge defines heading.',
+   {fontSize: '11px', color: '#555', whiteSpace: 'pre-wrap'}
+ ));
+
+ var pin26Mode = ui.Select({
+   items: ['Closed polygon', 'Open line'], value: 'Closed polygon',
+   style: {stretch: 'horizontal'}
+ });
+ pin25Panel.add(pin26Mode);
+ var pin26Status = ui.Label('No shape built.', {
+   fontSize: '11px', whiteSpace: 'pre-wrap'
+ });
+ pin25Panel.add(pin26Status);
+
+ function pin26Snapshot() {
+   return pin25Records.map(function(p) {
+     return [p.point_id, p.longitude, p.latitude].join(':');
+   }).join('|') + '/' + pin26Mode.getValue();
+ }
+ function pin26Bearing(a, b) {
+   var rad = Math.PI / 180;
+   var phi1 = a.latitude * rad;
+   var phi2 = b.latitude * rad;
+   var dl = (b.longitude - a.longitude) * rad;
+   var east = Math.sin(dl) * Math.cos(phi2);
+   var north = Math.cos(phi1) * Math.sin(phi2) -
+               Math.sin(phi1) * Math.cos(phi2) * Math.cos(dl);
+   return (Math.atan2(east, north) * 180 / Math.PI + 360) % 360;
+ }
+ function pin26Build() {
+   var mode = pin26Mode.getValue();
+   var minimum = mode === 'Closed polygon' ? 3 : 2;
+   if (pin25Records.length < minimum) {
+     pin26Status.setValue('Need at least ' + minimum + ' recorded points.');
+     return;
+   }
+   var coords = pin25Records.map(function(p) {
+     return [p.longitude, p.latitude];
+   });
+   var seen = {};
+   coords.forEach(function(c) { seen[c.join(',')] = true; });
+   if (Object.keys(seen).length < minimum) {
+     pin26Status.setValue('Not enough distinct points to build this shape.');
+     return;
+   }
+   if (coords[0][0] === coords[1][0] &&
+       coords[0][1] === coords[1][1]) {
+     pin26Status.setValue('First two points are identical; heading undefined.');
+     return;
+   }
+
+   var isPolygon = mode === 'Closed polygon';
+   var ring = coords.slice();
+   if (isPolygon) ring.push(coords[0].slice());
+   var geom = isPolygon ?
+     ee.Geometry.Polygon([ring], 'EPSG:4326', false) :
+     ee.Geometry.LineString(coords, 'EPSG:4326', false);
+   var center = geom.centroid(ee.ErrorMargin(1), ee.Projection('EPSG:4326'));
+   var cc = center.coordinates();
+   var lon = ee.Number(cc.get(0));
+   var lat = ee.Number(cc.get(1));
+   // North reference approximately 20 metres along the same meridian.
+   var northPoint = ee.Geometry.Point(
+     [lon, lat.add(20 / 111132)], 'EPSG:4326'
+   );
+   var northAxis = ee.Geometry.LineString(
+     [center.coordinates(), northPoint.coordinates()], 'EPSG:4326', false
+   );
+   var heading = pin26Bearing(pin25Records[0], pin25Records[1]);
+   var shapeId = 'SHAPE_' + new Date().toISOString().replace(/[-:]/g, '')
+     .replace(/\..*$/, '').replace('T', '_');
+   var metadata = {
+     shape_id: shapeId, crs: 'EPSG:4326',
+     head_deg: heading, north_deg: 0, center_lon: lon, center_lat: lat,
+     ref_m: 20, vertex_ct: coords.length,
+     note: 'heading is first vertex to second, clockwise from true north'
+   };
+   var boundary = ee.Geometry.LineString(isPolygon ? ring : coords,
+     'EPSG:4326', false);
+   pin26Shape = {
+     polygon: isPolygon, geometry: geom,
+     center: center, northPoint: northPoint,
+     boundary: boundary, northAxis: northAxis,
+     metadata: metadata, heading: heading, id: shapeId
+   };
+   pin26Signature = pin26Snapshot();
+
+   // Separate display layer, leaving AOI/sampleZone and radar layers intact.
+   var display = ee.FeatureCollection([
+     ee.Feature(boundary).set('role', 'boundary'),
+     ee.Feature(northAxis).set('role', 'north_axis')
+   ]).style({color: 'FFAA00', width: 3});
+   pin26Layer.setEeObject(display);
+   pin26Layer.setShown(true);
+   pin26Status.setValue('Calculating center...');
+   center.coordinates().evaluate(function(pos, err) {
+     if (pin26Signature !== pin26Snapshot()) return;
+     if (err || !pos) {
+       pin26Status.setValue('Center calculation error: ' + err);
+       return;
+     }
+     pin26Status.setValue(
+       shapeId + '\nType: ' + mode +
+       '\nCentroid latitude: ' + Number(pos[1]).toFixed(7) +
+       '\nCentroid longitude: ' + Number(pos[0]).toFixed(7) +
+       '\nFirst-edge true heading: ' + heading.toFixed(3) + ' degrees' +
+       '\nNorth reference: 0 degrees, about 20 m from centroid' +
+       '\nCRS: EPSG:4326 (WGS84)'
+     );
+   });
+ }
+
+ pin25Panel.add(ui.Button({
+   label: 'BUILD SHAPE + CENTER + HEADING',
+   style: {stretch: 'horizontal'}, onClick: pin26Build
+ }));
+
+ function pin26Export() {
+   if (!pin26Shape || pin26Signature !== pin26Snapshot()) {
+     pin26Status.setValue('Points/mode changed. Build the shape again before export.');
+     return;
+   }
+   var s = pin26Shape;
+   var folder = pin25FolderBox.getValue().replace(/^\s+|\s+$/g, '') || 'GEE_Exports';
+   var base = s.id;
+   function send(fc, suffix) {
+     Export.table.toDrive({
+       collection: fc, description: base + '_' + suffix,
+       folder: folder, fileNamePrefix: base + '_' + suffix,
+       fileFormat: 'SHP'
+     });
+   }
+   // A shapefile has ONE geometry type. Keep them separate.
+   if (s.polygon) {
+     send(ee.FeatureCollection([
+       ee.Feature(s.geometry, s.metadata).set('role', 'polygon')
+     ]), 'POLYGON');
+   }
+   send(ee.FeatureCollection([
+     ee.Feature(s.boundary, s.metadata).set('role', 'boundary'),
+     ee.Feature(s.northAxis, s.metadata).set('role', 'north_axis')
+   ]), 'LINES');
+   send(ee.FeatureCollection([
+     ee.Feature(s.center, s.metadata).set('role', 'centroid'),
+     ee.Feature(s.northPoint, s.metadata).set('role', 'true_north')
+   ]), 'ANCHORS');
+   send(ee.FeatureCollection(pin25Records.map(function(p, i) {
+     return ee.Feature(ee.Geometry.Point([p.longitude, p.latitude]), {
+       shape_id: s.id, point_id: p.point_id, name: p.name,
+       seq: i + 1, latitude: p.latitude, longitude: p.longitude
+     });
+   })), 'VERTICES');
+   pin26Status.setValue('Shapefile tasks created for ' + base +
+     '. Open the GEE Tasks tab and RUN each task. ' +
+     (s.polygon ? '4' : '3') + ' shapefile datasets will be exported.');
+ }
+ pin25Panel.add(ui.Button({
+   label: 'EXPORT SHAPE + REFERENCES TO DRIVE (SHP)',
+   style: {stretch: 'horizontal'}, onClick: pin26Export
+ }));
+ print('Module 26 loaded: connected shape, centroid and north references.');
