@@ -1,0 +1,262 @@
+//Section 1//
+
+/*
+ UNIFIED SENTINEL-5 / SENTINEL-5P (TROPOMI) — REV A
+ Google Earth Engine JavaScript Code Editor
+ Default P1 = S5, P2 = S5PT. S5 intentionally BLOCKED until user provides
+ a validated, compatible Earth Engine ImageCollection asset (no substitution).
+ Usage: paste entire file into https://code.earthengine.google.com/ and Run.
+ Rev A: 2026-10-30. NOT YET LIVE-TESTED IN GEE.
+*/
+
+// =============== MODULE 01: CONFIGURATION & PRODUCT REGISTRY ===============
+var CFG = {
+  s5Asset: '',           // Supply an EE ImageCollection asset with validated S5 data.
+  s5BandMap: {},         // Map PRODUCT KEY -> actual S5 band, e.g. 'NO2_TROP':'no2_trop'.
+  s5Units: {},           // Map PRODUCT KEY -> original S5 units; must equal product units.
+  s5Validated: false,    // Set true ONLY after confirming sensor, processing, units, and assets.
+  scaleMeters: 7000,    // Analysis scale; L3 grid spacing is NOT native sensor resolution.
+  maxPixels: 1e10,
+  maxTasks: 10,
+  exportFolder: 'GEE_S5_S5PT_RevA',
+  visPalette: ['#1a237e','#283593','#1976d2','#00acc1','#7cb342','#fdd835','#f57c00','#d32f2f'],
+  deltaPalette: ['#1258a8','#58a5d6','#ffffff','#f0a3a0','#b71928']
+};
+var PRODUCTS = {
+ 'NO2_TROP': {cat:'Main — NO2', label:'NO2 • tropospheric column', coll:'NO2', band:'tropospheric_NO2_column_number_density', units:'mol/m²', min:0, max:0.0002},
+ 'NO2_TOTAL':{cat:'Main — NO2', label:'NO2 • total column',coll:'NO2',band:'NO2_column_number_density',units:'mol/m²',min:0,max:0.0003},
+ 'NO2_STRAT':{cat:'Main — NO2',label:'NO2 • stratospheric column',coll:'NO2',band:'stratospheric_NO2_column_number_density',units:'mol/m²',min:0,max:0.00012},
+ 'O3_TOTAL':{cat:'Main — O3',label:'O3 • total column',coll:'O3',band:'O3_column_number_density',units:'mol/m²',min:0.09,max:0.19},
+ 'O3_TROP':{cat:'Main — O3',label:'O3 • tropospheric column (coarse special product)',coll:'O3_TCL',band:'ozone_tropospheric_vertical_column',units:'mol/m²',min:0,max:0.01},
+ 'SO2':{cat:'Main — SO2',label:'SO2 • vertical column',coll:'SO2',band:'SO2_column_number_density',units:'mol/m²',min:0,max:0.001},
+ 'SO2_15KM':{cat:'Main — SO2',label:'SO2 • assumed plume at 15 km',coll:'SO2',band:'SO2_column_number_density_15km',units:'mol/m²',min:0,max:0.001},
+ 'HCHO':{cat:'Main — HCHO',label:'HCHO • tropospheric column',coll:'HCHO',band:'tropospheric_HCHO_column_number_density',units:'mol/m²',min:0,max:0.0003},
+ 'AER_AI':{cat:'Aerosols — measured',label:'UV absorbing aerosol index (AAI/UVAI)',coll:'AER_AI',band:'absorbing_aerosol_index',units:'index',min:-2,max:3},
+ 'AER_LH':{cat:'Aerosols — measured',label:'Aerosol layer height',coll:'AER_LH',band:'aerosol_height',units:'m',min:0,max:6000},
+ 'AER_PRESS':{cat:'Aerosols — measured',label:'Aerosol mid-pressure',coll:'AER_LH',band:'aerosol_mid_pressure',units:'Pa',min:20000,max:100000},
+ 'CO':{cat:'Other — trace gases',label:'CO • total column',coll:'CO',band:'CO_column_number_density',units:'mol/m²',min:0,max:0.05},
+ 'CH4':{cat:'Other — trace gases',label:'CH4 • dry-air mixing ratio',coll:'CH4',band:'CH4_column_volume_mixing_ratio_dry_air',units:'ppb',min:1700,max:2000},
+ 'CLOUD_FRAC':{cat:'Other — clouds',label:'Cloud • effective fraction',coll:'CLOUD',band:'cloud_fraction',units:'fraction',min:0,max:1},
+ 'CLOUD_TOP':{cat:'Other — clouds',label:'Cloud • top height',coll:'CLOUD',band:'cloud_top_height',units:'m',min:0,max:15000},
+ 'CLOUD_PRESS':{cat:'Other — clouds',label:'Cloud • top pressure',coll:'CLOUD',band:'cloud_top_pressure',units:'Pa',min:10000,max:100000},
+ 'SOLAR_ZENITH':{cat:'Other — viewing geometry',label:'Solar zenith angle (NO2 product)',coll:'NO2',band:'solar_zenith_angle',units:'degrees',min:0,max:90},
+ 'SENSOR_ZENITH':{cat:'Other — viewing geometry',label:'Sensor zenith angle (NO2 product)',coll:'NO2',band:'sensor_zenith_angle',units:'degrees',min:0,max:70}
+};
+var UNAVAILABLE = [
+ 'CHOCHO (glyoxal): no verified ready-to-use public GEE collection in this build',
+ 'BrO / OClO / water vapor: require verified ingestion or dedicated asset',
+ 'Aerosol optical thickness: distinct from AAI; no AOT substitute permitted',
+ 'Dust / smoke / volcanic ash: AAI may indicate absorbing aerosols, but is NOT a species classifier',
+ 'O3 vertical profiles, L1B spectra, fluorescence, surface UV: not wired to public GEE L3 collections',
+ 'Sentinel-5 proper (S5): requires a separately validated Earth Engine asset/adapter'
+];
+var keys = Object.keys(PRODUCTS);
+var productLabels = keys.map(function(k){return PRODUCTS[k].cat+' | '+PRODUCTS[k].label+' ['+k+']';});
+var keyByLabel = {}; productLabels.forEach(function(s,i){keyByLabel[s]=keys[i];});
+
+// =============== MODULE 02: STATE, AOI, LAYOUT ===============================
+var state = {last:null,aoi:null,drawn:false, busy:false};
+var left = ui.Panel({style:{width:'425px',padding:'9px',backgroundColor:'#f7f8fb'}});
+var map = ui.Map(); map.style().set('stretch','both'); map.setCenter(-70.87,42.49,7);
+map.setControlVisibility({layerList:true,zoomControl:true,mapTypeControl:true,scaleControl:true});
+var output = ui.Panel({style:{height:'140px',stretch:'horizontal',padding:'8px'}});
+var statusLabel = ui.Label(
+  'Ready. Default S5:S5PT. S5 unavailable until a validated S5 asset is connected.',
+  {
+    color: '#a03810',
+    fontSize: '12px',
+    whiteSpace: 'pre-wrap'
+  }
+);
+var title = ui.Label('S5 / S5PT  •  UNIFIED REV A',{fontSize:'18px',fontWeight:'bold',color:'#20365d'});
+left.add(title);
+left.add(ui.Label('Mission comparison • verified availability • time series / exports',{fontSize:'11px'}));
+function heading(t){return ui.Label(t,{fontSize:'13px',fontWeight:'bold',margin:'11px 0 3px 0',color:'#24477c'});}
+function txt(v){return ui.Textbox({value:String(v),style:{stretch:'horizontal'}});}
+function sel(items,value){return ui.Select({items:items,value:value,style:{stretch:'horizontal'}});}
+function two(label,widget){var p=ui.Panel({layout:ui.Panel.Layout.flow('horizontal'),style:{stretch:'horizontal'}});p.add(ui.Label(label,{width:'112px',fontSize:'11px'}));p.add(widget);return p;}
+function note(s){left.add(ui.Label(s,{fontSize:'11px',whiteSpace:'pre-wrap',color:'#5a6270'}));}
+function say(s, error) {
+  statusLabel.setValue(s);
+  statusLabel.style().set(
+    'color',
+    error ? '#b22222' : '#18704a'
+  );
+  print('[Rev A] ' + s);
+}
+
+//Section 2//
+
+// AOI: starts unset, free draw/rectangle, clear WITHOUT recentering.
+left.add(heading('01  AOI / Site Investigation'));
+var aoitxt=ui.Label('AOI: NOT SET. Draw a rectangle or polygon on the map.',{fontSize:'11px'});
+left.add(aoitxt);
+var tools=map.drawingTools(); tools.setShown(true); tools.setDrawModes(['rectangle','polygon']);
+function getAOI(){var layers=tools.layers();if(layers.length()===0) return null;try{return layers.get(layers.length()-1).getEeObject();}catch(e){return null;}}
+function updateAOI(){state.aoi=getAOI();aoitxt.setValue(state.aoi?'AOI: drawn geometry active':'AOI: NOT SET');}
+tools.onDraw(updateAOI);tools.onEdit(updateAOI);tools.onErase(updateAOI);
+var aoiButtons=ui.Panel({layout:ui.Panel.Layout.flow('horizontal')});
+aoiButtons.add(ui.Button({label:'Draw polygon',onClick:function(){tools.setShape('polygon');tools.draw();}}));
+aoiButtons.add(ui.Button({label:'Draw rectangle',onClick:function(){tools.setShape('rectangle');tools.draw();}}));
+aoiButtons.add(ui.Button({label:'Clear AOI',onClick:function(){while(tools.layers().length()>0){tools.layers().remove(tools.layers().get(0));}state.aoi=null;aoitxt.setValue('AOI: NOT SET');say('AOI cleared; map position unchanged.',false);}}));
+left.add(aoiButtons);
+
+// =============== MODULE 03: MISSION AND PRODUCT CONTROLS =====================
+left.add(heading('02  Mission comparison'));
+var pair=sel(['S5:S5PT','S5:S5','S5PT:S5','S5PT:S5PT'],'S5:S5PT');left.add(two('Mission pair',pair));
+var p1product=sel(productLabels,productLabels[0]);var p2product=sel(productLabels,productLabels[0]);
+var p1start=txt('2024-08-01');var p1end=txt('2024-09-01');
+var p2start=txt('2024-08-01');var p2end=txt('2024-09-01');
+left.add(heading('03  Panel 1 (P1)'));
+left.add(two('Product',p1product));left.add(two('Start inclusive',p1start));left.add(two('End exclusive',p1end));
+left.add(heading('04  Panel 2 (P2)'));
+left.add(two('Product',p2product));left.add(two('Start inclusive',p2start));left.add(two('End exclusive',p2end));
+left.add(heading('05  Visualization / statistics'));
+var reducer=sel(['mean','median','max','min'],'mean');left.add(two('Composite',reducer));
+var opacity=ui.Slider({min:0,max:1,value:0.65,step:0.05,style:{stretch:'horizontal'}});left.add(two('P2 overlay',opacity));
+var sig=ui.Slider({min:0.25,max:4,value:2,step:0.25,style:{stretch:'horizontal'}});left.add(two('Delta σ bracket',sig));
+var scaleBox=txt(CFG.scaleMeters);left.add(two('Analysis scale m',scaleBox));
+var p1vis=ui.Checkbox('Show P1',true);var p2vis=ui.Checkbox('Show P2 overlay',true);var deltaVis=ui.Checkbox('Show signed delta (P2−P1)',false);
+left.add(ui.Panel([p1vis,p2vis,deltaVis],ui.Panel.Layout.flow('vertical')));
+var panelStats=ui.Label('No statistics computed.',{fontSize:'11px',whiteSpace:'pre-wrap'});left.add(panelStats);
+
+// =============== MODULE 04: DATA ACCESS / GUARDS =============================
+
+function isoOk(s) {
+  if (typeof s !== 'string') return false;
+
+  var parts = s.split('-');
+  if (parts.length !== 3) return false;
+
+  if (parts[0].length !== 4 ||
+      parts[1].length !== 2 ||
+      parts[2].length !== 2) return false;
+
+  var y = Number(parts[0]);
+  var m = Number(parts[1]);
+  var d = Number(parts[2]);
+
+  if (!isFinite(y) || !isFinite(m) || !isFinite(d)) return false;
+  if (Math.floor(y) !== y ||
+      Math.floor(m) !== m ||
+      Math.floor(d) !== d) return false;
+
+  if (y < 100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+
+  var check = new Date(Date.UTC(y, m - 1, d));
+
+  return check.getUTCFullYear() === y &&
+         check.getUTCMonth() === m - 1 &&
+         check.getUTCDate() === d;
+}
+
+function parseDates(a,b){if(!isoOk(a)||!isoOk(b)||a>=b) throw Error('Date invalid: require ISO YYYY-MM-DD with end after start.');}
+function panelMissions(){var t=pair.getValue().split(':');return {p1:t[0],p2:t[1]};}
+function getConfig(panel){return {mission:panelMissions()[panel],key:keyByLabel[panel==='p1'?p1product.getValue():p2product.getValue()],start:panel==='p1'?p1start.getValue():p2start.getValue(),end:panel==='p1'?p1end.getValue():p2end.getValue()};}
+function accessAllowed(mission,key){
+ if(mission==='S5PT')return {ok:true};
+ if(!CFG.s5Asset||!CFG.s5Validated)return {ok:false,why:'S5 asset is not configured/validated. Configure CFG.s5Asset and CFG.s5Validated. No S5PT substitution.'};
+ if(!CFG.s5BandMap[key])return {ok:false,why:'S5 band mapping missing for '+key};
+ if(CFG.s5Units[key]!==PRODUCTS[key].units)return {ok:false,why:'S5 unit mismatch/unknown for '+key+'. Expected '+PRODUCTS[key].units};
+ return {ok:true};
+}
+function collectionFor(c,region){
+ parseDates(c.start,c.end);
+ var prod=PRODUCTS[c.key];var asset,band;
+ if(c.mission==='S5PT'){asset='COPERNICUS/S5P/OFFL/L3_'+prod.coll;band=prod.band;}
+ else {asset=CFG.s5Asset;band=CFG.s5BandMap[c.key];}
+ return ee.ImageCollection(asset).filterBounds(region).filterDate(c.start,c.end).select([band],['value']);
+}
+function compose(coll,how){var im;if(how==='median')im=coll.median();else if(how==='max')im=coll.max();else if(how==='min')im=coll.min();else im=coll.mean();return im.rename('value');}
+function getScale(){var sc=Number(scaleBox.getValue());if(!isFinite(sc)||sc<1000||sc>50000)throw Error('Analysis scale must be between 1,000 and 50,000 meters.');return sc;}
+function validateCompare(c1,c2){if(c1.key!==c2.key)throw Error('Signed numerical delta requires SAME exact product key and compatible units. Select identical product keys.');}
+function availableBoth(c1,c2){var a=accessAllowed(c1.mission,c1.key),b=accessAllowed(c2.mission,c2.key);if(!a.ok)throw Error('P1: '+a.why);if(!b.ok)throw Error('P2: '+b.why);}
+function countBoth(c1,c2,region,callback){var a=collectionFor(c1,region),b=collectionFor(c2,region);ee.Dictionary({P1:a.size(),P2:b.size()}).evaluate(function(result,error){if(error){say('Dataset check failed: '+error,true);return;}callback(a,b,result);});}
+function renderLegend(min,max,units,delta){var p=ui.Panel({style:{padding:'5px 0'}});p.add(ui.Label((delta?'Delta':'Product')+' | '+units+' | '+min.toPrecision(3)+' .. '+max.toPrecision(3),{fontSize:'11px'}));var pal=delta?CFG.deltaPalette:CFG.visPalette;p.add(ui.Thumbnail({image:ee.Image.pixelLonLat().select(0).multiply(0).add(ee.Image.pixelLonLat().select(0)),params:{bbox:[-180,0,180,1],dimensions:'340x12',min:-180,max:180,palette:pal},style:{height:'13px',width:'340px',margin:'0'}}));return p;}
+function showLayer(img, prod, name, alpha) {
+  map.addLayer(
+    img,
+    {
+      min: prod.min,
+      max: prod.max,
+      palette: CFG.visPalette
+    },
+    name,
+    true,
+    alpha
+  );
+}
+
+// =============== MODULE 05: MAP COMPARISON & STATS ===========================
+left.add(heading('06  Compare / inspect'));
+var compareButton=ui.Button({label:'RUN P1 / P2 COMPARISON',style:{stretch:'horizontal'},onClick:function(){
+ try{
+
+//Section 3//
+
+  var r=getAOI();if(!r)throw Error('Draw an AOI first.');var c1=getConfig('p1'),c2=getConfig('p2');availableBoth(c1,c2);var sc=getScale();
+  countBoth(c1,c2,r,function(a,b,counts){if(!counts){say('No dataset count result.',true);return;}
+   var n1=counts.P1,n2=counts.P2;if(!n1||!n2){say('No matching scenes: P1='+n1+', P2='+n2+'. Change date/AOI.',true);return;}
+   var i1=compose(a,reducer.getValue()).clip(r),i2=compose(b,reducer.getValue()).clip(r);map.layers().reset();
+   var prod1=PRODUCTS[c1.key],prod2=PRODUCTS[c2.key];
+   if(p1vis.getValue())showLayer(i1,prod1,'P1 '+c1.mission+' '+c1.key,1);
+   if(p2vis.getValue())showLayer(i2,prod2,'P2 '+c2.mission+' '+c2.key,opacity.getValue());
+   var canDelta=(c1.key===c2.key);
+   if(canDelta){var d=i2.subtract(i1).rename('delta');var stats=d.reduceRegion({reducer:ee.Reducer.mean().combine({reducer2:ee.Reducer.stdDev(),sharedInputs:true}).combine({reducer2:ee.Reducer.minMax(),sharedInputs:true}),geometry:r,scale:sc,maxPixels:CFG.maxPixels,tileScale:4});
+    stats.evaluate(function(z,err){if(err){panelStats.setValue('Statistics error: '+err);return;}var mu=z&&z.delta_mean,sd=z&&z.delta_stdDev;panelStats.setValue('P1 scenes: '+n1+' | P2 scenes: '+n2+'\nDelta P2−P1 ('+prod1.units+')\nMean: '+mu+'\nSD: '+sd+'\nMin: '+z.delta_min+' | Max: '+z.delta_max+'\nσ bracket: '+(mu-sig.getValue()*sd)+' .. '+(mu+sig.getValue()*sd));});
+    if(deltaVis.getValue()){d.reduceRegion({reducer:ee.Reducer.stdDev(),geometry:r,scale:sc,maxPixels:CFG.maxPixels,tileScale:4}).evaluate(function(v,err){if(err||!v||!v.delta){say('Delta σ unavailable; P1/P2 rendered.',true);return;}var lim=Math.max(v.delta*sig.getValue(),1e-12);map.addLayer(d,{min:-lim,max:lim,palette:CFG.deltaPalette},'Delta P2−P1 (negative blue / positive red)',true);});}
+   }else{panelStats.setValue('P1 scenes '+n1+'; P2 scenes '+n2+'\nDifferent product keys: independent overlays only; arithmetic delta blocked.');if(deltaVis.getValue())say('Delta blocked: choose the same product key on both panels.',true);}
+   state.last={c1:c1,c2:c2,i1:i1,i2:i2,region:r,canDelta:canDelta};say('Comparison rendered. P1 scenes='+n1+'; P2 scenes='+n2+(canDelta?'. Matched product delta eligible.':'. Different products: overlay only.'),false);
+  });
+ }catch(e){say(e.message,true);}
+}});
+left.add(compareButton);
+var diagnostics=ui.Button({label:'Inspect selected collection & bands',style:{stretch:'horizontal'},onClick:function(){try{var c=getConfig('p2'),r=getAOI();if(!r)throw Error('Draw AOI first.');var a=accessAllowed(c.mission,c.key);if(!a.ok)throw Error(a.why);var col=collectionFor(c,r);print('P2 config',c);print('P2 scene count',col.size());print('P2 first metadata',col.first());print('P2 first bands',ee.Image(col.first()).bandNames());say('P2 diagnostic objects printed in Console.',false);}catch(e){say(e.message,true);}}});left.add(diagnostics);
+
+// =============== MODULE 06: EXPORT / TIME SERIES =============================
+left.add(heading('07  Time-series export (P1 or P2)'));
+var source=sel(['P1','P2'],'P2');left.add(two('Export from',source));
+var cadence=sel(['Every day','Every week','Every month','Every year','Every other month','Every other year','First N sequential periods'],'Every month');left.add(two('Cadence',cadence));
+var basePeriod=sel(['day','week','month','year'],'month');left.add(two('N step unit',basePeriod));
+var nbox=txt('10');left.add(two('Sequential N ≤10',nbox));
+var expStart=txt('2024-01-01');var expEnd=txt('2024-07-01');left.add(two('Range start',expStart));left.add(two('Range end',expEnd));
+var exportType=sel(['GeoTIFF (one task per period)','CSV statistics (one table task)','GeoTIFF + CSV'],'GeoTIFF (one task per period)');left.add(two('Export type',exportType));
+var taskPreview=ui.Label('No export plan yet.',{fontSize:'11px',whiteSpace:'pre-wrap'});left.add(taskPreview);
+function utcDate(s){var a=s.split('-').map(Number);return new Date(Date.UTC(a[0],a[1]-1,a[2]));}
+function stamp(d){return d.toISOString().slice(0,10);}
+function stepDate(date,unit,steps){var d=new Date(date.getTime());if(unit==='day')d.setUTCDate(d.getUTCDate()+steps);else if(unit==='week')d.setUTCDate(d.getUTCDate()+7*steps);else if(unit==='month'){var orig=d.getUTCDate();d.setUTCDate(1);d.setUTCMonth(d.getUTCMonth()+steps);var max=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,0)).getUTCDate();d.setUTCDate(Math.min(orig,max));}else {var m=d.getUTCMonth(),day=d.getUTCDate();d.setUTCDate(1);d.setUTCFullYear(d.getUTCFullYear()+steps);d.setUTCMonth(m);var last=new Date(Date.UTC(d.getUTCFullYear(),m+1,0)).getUTCDate();d.setUTCDate(Math.min(day,last));}return d;}
+function plan(){var a=expStart.getValue(),b=expEnd.getValue();parseDates(a,b);var start=utcDate(a),end=utcDate(b),cad=cadence.getValue();var unit='month',stride=1;if(cad==='Every day')unit='day';if(cad==='Every week')unit='week';if(cad==='Every year')unit='year';if(cad==='Every other month'){unit='month';stride=2;}if(cad==='Every other year'){unit='year';stride=2;}if(cad==='First N sequential periods')unit=basePeriod.getValue();var lim=CFG.maxTasks;if(cad==='First N sequential periods'){lim=Number(nbox.getValue());if (!isFinite(lim) || Math.floor(lim) !== lim||lim<1||lim>10)throw Error('Sequential N must be integer 1–10.');}
+ var out=[],cursor=new Date(start.getTime()),ix=0;while(cursor<end&&out.length<lim){var next=stepDate(cursor,unit,stride);if(next<=cursor)throw Error('Period step did not advance.');out.push({start:stamp(cursor),end:stamp(next<end?next:end),index:++ix});cursor=next;}return {items:out,truncated:cursor<end,unit:unit,stride:stride};}
+left.add(ui.Button({label:'PREVIEW EXPORT SCHEDULE',style:{stretch:'horizontal'},onClick:function(){try{var p=plan();taskPreview.setValue(p.items.map(function(x){return x.index+': '+x.start+' to '+x.end;}).join('\n')+(p.truncated?'\nTRUNCATED at '+CFG.maxTasks+' tasks; move range start to continue.':''));say('Preview complete. No tasks submitted.',false);}catch(e){say(e.message,true);}}}));
+function filename(mission,key,interval){return ('REV_A_'+mission+'_'+key+'_'+interval.start.replace(/-/g,'')+'_'+interval.end.replace(/-/g,'')).replace(/[^a-zA-Z0-9_]/g,'_');}
+function exportSelected(){
+
+//Section 4//
+ var r=getAOI();if(!r)throw Error('Draw an AOI first.');var c=getConfig(source.getValue()==='P1'?'p1':'p2');var access=accessAllowed(c.mission,c.key);if(!access.ok)throw Error(access.why);var schedule=plan();if(!schedule.items.length)throw Error('Empty export range.');var scale=getScale();
+ var allStats=[],periods=schedule.items,images=[];periods.forEach(function(x){var d={mission:c.mission,key:c.key,start:x.start,end:x.end};var col=collectionFor(d,r);images.push({interval:x,collection:col});});
+ // Single batch count read before any export tasks are submitted.
+ ee.List(images.map(function(a){return a.collection.size();})).evaluate(function(counts,error){if(error){say('Export scene preflight failed: '+error,true);return;}
+  var valid=images.filter(function(item,i){item.n=counts[i];return counts[i]>0;});var skipped=images.length-valid.length;if(!valid.length){say('No images in selected periods. No export tasks created.',true);return;}
+  var t=exportType.getValue(),doRaster=t.indexOf('GeoTIFF')>=0,doCsv=t.indexOf('CSV')>=0;
+  valid.forEach(function(item){var x=item.interval;var im=compose(item.collection,reducer.getValue()).clip(r).toFloat();var name=filename(c.mission,c.key,x);
+   if(doRaster)Export.image.toDrive({image:im,description:name,folder:CFG.exportFolder,fileNamePrefix:name,region:r,scale:scale,maxPixels:CFG.maxPixels,fileFormat:'GeoTIFF',formatOptions:{cloudOptimized:true}});
+   if(doCsv){var stat=im.reduceRegion({reducer:ee.Reducer.mean().combine({reducer2:ee.Reducer.stdDev(),sharedInputs:true}).combine({reducer2:ee.Reducer.minMax(),sharedInputs:true}),geometry:r,scale:scale,maxPixels:CFG.maxPixels,tileScale:4});var row=ee.Feature(null,{mission:c.mission,product_key:c.key,unit:PRODUCTS[c.key].units,start:x.start,end_exclusive:x.end,scene_count:item.n,collection:(c.mission==='S5PT'?'COPERNICUS/S5P/OFFL/L3_'+PRODUCTS[c.key].coll:CFG.s5Asset),composite:reducer.getValue(),analysis_scale_m:scale}).set(stat);allStats.push(row);}
+  });
+  if(doCsv)Export.table.toDrive({collection:ee.FeatureCollection(allStats),description:'REV_A_timeseries_'+c.mission+'_'+c.key,folder:CFG.exportFolder,fileNamePrefix:'REV_A_timeseries_'+c.mission+'_'+c.key,fileFormat:'CSV'});
+  say('Prepared '+valid.length+' nonempty period(s); '+skipped+' empty skipped. '+(doRaster?valid.length+' GeoTIFF task(s). ':'')+(doCsv?'1 CSV task. ':'')+'Open Tasks tab and click RUN for each. Server task completion NOT verified.',false);
+ });
+}
+left.add(ui.Button({label:'CREATE EXPORT TASKS (manual RUN)',style:{stretch:'horizontal'},onClick:function(){try{exportSelected();}catch(e){say(e.message,true);}}}));
+note('Exports capped at 10 image periods per batch. Dates are UTC; end exclusive. Empty intervals skipped after server preflight. GeoTIFF is not a video. Batch tasks must be started in GEE Tasks tab.');
+
+// =============== MODULE 07: PRODUCT COVERAGE & STATUS =======================
+left.add(heading('08  Catalog limitations / interpretation'));
+note(UNAVAILABLE.join('\n• '));
+left.add(heading('09  System status'));
+left.add(statusLabel);
+left.add(ui.Label('Rev A prototype. Browser parsing checked; Earth Engine execution and collection-specific band tests are pending.',{fontSize:'10px',color:'#666'}));
+var right=ui.Panel({widgets:[map,output],layout:ui.Panel.Layout.flow('vertical'),style:{stretch:'both'}});
+ui.root.clear();ui.root.add(ui.SplitPanel({firstPanel:left,secondPanel:right,orientation:'horizontal',wipe:false,style:{stretch:'both'}}));
+output.add(ui.Label('Blue = negative P2−P1, white = zero, red = positive. Difference only for identical product keys and unit-validated sources.',{fontSize:'12px'}));
+output.add(ui.Label('Start by drawing an AOI. Default S5:S5PT is intentionally blocked until an S5 asset is provided. For immediate S5PT exploration choose S5PT:S5PT.',{fontSize:'12px',color:'#985016'}));
+say('Rev A loaded. Choose S5PT:S5PT for immediate public GEE collection tests; default S5:S5PT is retained.',false);
